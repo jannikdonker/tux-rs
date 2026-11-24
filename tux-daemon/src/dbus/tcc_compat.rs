@@ -370,12 +370,12 @@ mod inner {
         }
 
         fn active_profile_inner(&self) -> Option<TuxProfile> {
-            let assignments = self.assignments_rx.borrow().clone();
-            let power = *self.power_rx.borrow();
-            let power_mode = self.power_mode_rx.borrow().clone();
-            let id = power_mode
-                .effective_profile(&assignments, power, &self.slots)
-                .to_string();
+            let (_, id) = super::super::resolve_power_mode_pair(
+                &self.power_mode_rx,
+                &self.assignments_rx,
+                &self.power_rx,
+                &self.slots,
+            );
             self.store.read().ok()?.get(&id).cloned()
         }
 
@@ -1145,6 +1145,40 @@ mod inner {
             let profile: TccProfile = serde_json::from_str(&json).unwrap();
             assert_eq!(profile.id, "default-1");
             assert_eq!(profile.name, "Office");
+        }
+
+        #[test]
+        fn get_active_profile_json_respects_override_and_hold() {
+            let (pm_tx, pm_rx) = watch::channel(PowerModeState::new());
+            let slots = PowerProfilesConfig {
+                power_saver: "custom-1".to_string(),
+                balanced: "default-1".to_string(),
+                performance: "__high_performance__".to_string(),
+                ..PowerProfilesConfig::default()
+            };
+            let iface = make_iface().with_power_mode(pm_rx, slots);
+
+            pm_tx.send_modify(|pm| {
+                pm.set_override(crate::power_mode::PowerProfileSlot::PowerSaver);
+            });
+            let profile: TccProfile =
+                serde_json::from_str(&iface.get_active_profile_json()).unwrap();
+            assert_eq!(profile.id, "custom-1");
+            assert_eq!(profile.name, "MyProfile");
+
+            pm_tx.send_modify(|pm| {
+                pm.hold(
+                    crate::power_mode::PowerProfileSlot::Performance,
+                    "benchmark",
+                    "org.example.Bench",
+                    ":1.50",
+                )
+                .unwrap();
+            });
+            let profile: TccProfile =
+                serde_json::from_str(&iface.get_active_profile_json()).unwrap();
+            assert_eq!(profile.id, "__high_performance__");
+            assert_eq!(profile.name, "High Performance");
         }
 
         #[test]

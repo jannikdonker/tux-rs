@@ -517,6 +517,33 @@ async fn main() -> anyhow::Result<()> {
     let sig_power_rx = power_rx.clone();
     let sig_power_mode_rx = power_mode_rx.clone();
 
+    // Start the desktop PowerProfiles service first so `GetPowerModeState.enabled`
+    // accurately reflects whether the ppd-compatible bus interface is active.
+    let power_profiles_handle = if power_profiles_enabled {
+        match dbus::power_profiles::serve_on_bus(dbus::power_profiles::PowerProfilesDeps {
+            bus_type: dbus::BusType::System,
+            power_mode_tx: power_mode_tx.clone(),
+            power_mode_rx: power_mode_rx.clone(),
+            assignments_rx: pp_assignments_rx,
+            power_rx: pp_power_rx,
+            slots: config.power_profiles.clone(),
+            store: profile_store.clone(),
+            drivers: dbus::power_profiles::PowerProfilesDrivers::detect(device.descriptor.platform),
+            shutdown_rx: shutdown_tx.subscribe(),
+        })
+        .await
+        {
+            Ok(handle) => handle,
+            Err(e) => {
+                warn!("failed to start power-profiles D-Bus service: {e}");
+                None
+            }
+        }
+    } else {
+        info!("power-profiles D-Bus integration disabled");
+        None
+    };
+
     let conn = dbus::serve_on_bus(dbus::DbusConfig {
         bus_type: dbus::BusType::System,
         device: &device,
@@ -539,7 +566,7 @@ async fn main() -> anyhow::Result<()> {
         manual_pwms_tx,
         gpu_telemetry: Some(Arc::new(gpu::GpuTelemetry::discover())),
         power_mode_rx: power_mode_rx.clone(),
-        power_profiles_enabled,
+        power_profiles_enabled: power_profiles_handle.is_some(),
     })
     .await?;
 
@@ -551,31 +578,6 @@ async fn main() -> anyhow::Result<()> {
         config.power_profiles.clone(),
         shutdown_tx.subscribe(),
     );
-
-    let power_profiles_handle = if power_profiles_enabled {
-        match dbus::power_profiles::serve_on_bus(dbus::power_profiles::PowerProfilesDeps {
-            bus_type: dbus::BusType::System,
-            power_mode_tx: power_mode_tx.clone(),
-            power_mode_rx: power_mode_rx.clone(),
-            assignments_rx: pp_assignments_rx,
-            power_rx: pp_power_rx,
-            slots: config.power_profiles.clone(),
-            store: profile_store.clone(),
-            drivers: dbus::power_profiles::PowerProfilesDrivers::detect(device.descriptor.platform),
-            shutdown_rx: shutdown_tx.subscribe(),
-        })
-        .await
-        {
-            Ok(handle) => handle,
-            Err(e) => {
-                warn!("failed to start power-profiles D-Bus service: {e}");
-                None
-            }
-        }
-    } else {
-        info!("power-profiles D-Bus integration disabled in config");
-        None
-    };
 
     // 10a. Spawn sleep monitor for suspend/resume handling.
     {
@@ -797,7 +799,7 @@ fn resolve_profile_id(
     slots: &config::PowerProfilesConfig,
     state: PowerState,
 ) -> String {
-    let assignments = assignments_rx.borrow();
+    let assignments = assignments_rx.borrow().clone();
     let mode = power_mode_rx.borrow();
     mode.effective_profile(&assignments, state, slots)
         .to_string()

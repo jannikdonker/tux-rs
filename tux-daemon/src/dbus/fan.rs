@@ -72,12 +72,12 @@ impl FanInterface {
 
     /// Persist the current fan config to the effective active profile on disk.
     fn persist_to_active_profile(&self, config: &FanConfig) {
-        let assignments = self.assignments_rx.borrow().clone();
-        let power = *self.power_rx.borrow();
-        let power_mode = self.power_mode_rx.borrow().clone();
-        let active_id = power_mode
-            .effective_profile(&assignments, power, &self.slots)
-            .to_string();
+        let (_, active_id) = super::resolve_power_mode_pair(
+            &self.power_mode_rx,
+            &self.assignments_rx,
+            &self.power_rx,
+            &self.slots,
+        );
         if let Ok(mut store) = self.store.write() {
             if let Err(e) = store.update_fan_settings(&active_id, config) {
                 tracing::warn!("failed to persist fan curve to profile '{active_id}': {e}");

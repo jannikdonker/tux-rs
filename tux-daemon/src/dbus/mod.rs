@@ -151,6 +151,11 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
     #[cfg(feature = "tcc-compat")]
     let compat_slots = slots.clone();
 
+    #[cfg(feature = "tcc-compat")]
+    let compat_assignments_tx = assignments_tx.clone();
+    #[cfg(feature = "tcc-compat")]
+    let compat_keyboards = keyboards.clone();
+
     let device_iface = DeviceInterface::new(
         device.descriptor.name.to_string(),
         format!("{:?}", device.descriptor.platform),
@@ -164,13 +169,13 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
 
     let profile_iface = ProfileInterface::new(
         store.clone(),
-        assignments_tx.clone(),
+        assignments_tx,
         assignments_rx.clone(),
         applier,
         power_rx.clone(),
         daemon_config.clone(),
     )
-    .with_power_mode(power_mode_rx.clone(), power_profiles_enabled);
+    .with_power_mode(power_mode_rx.clone(), slots.clone(), power_profiles_enabled);
 
     let settings_iface = SettingsInterface::new(
         device,
@@ -230,7 +235,7 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
     }
 
     if !keyboards.is_empty() {
-        let kb_iface = KeyboardInterface::new(keyboards.clone());
+        let kb_iface = KeyboardInterface::new(keyboards);
         builder = builder.serve_at(OBJECT_PATH, kb_iface)?;
         info!("keyboard LED interface registered");
     }
@@ -262,7 +267,7 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
         (None, None) => {}
     }
 
-    if let Some(gpu) = gpu_backend.clone() {
+    if let Some(gpu) = gpu_backend {
         let gpu_iface = GpuPowerInterface::new(gpu);
         builder = builder.serve_at(OBJECT_PATH, gpu_iface)?;
         info!("GPU power control interface registered");
@@ -275,11 +280,11 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
             compat_fan_backend,
             compat_config_rx,
             compat_store,
-            assignments_tx, // Arc clone shared via ProfileInterface
+            Arc::new(compat_assignments_tx),
             compat_assignments_rx,
             compat_power_rx,
             compat_charging,
-            keyboards, // shared keyboard references
+            compat_keyboards,
             compat_gpu,
             compat_cpu_governor,
             compat_tdp,
@@ -295,15 +300,17 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
     Ok(conn)
 }
 
-fn snapshot_power_mode_pair(
+/// Resolve `(active_slot, effective_profile_id)` sequentially without overlapping
+/// `watch::Ref` borrows or cloning [`PowerModeState`].
+pub(super) fn resolve_power_mode_pair(
     power_mode_rx: &watch::Receiver<PowerModeState>,
     assignments_rx: &watch::Receiver<ProfileAssignments>,
     power_rx: &watch::Receiver<PowerState>,
     slots: &PowerProfilesConfig,
 ) -> (&'static str, String) {
-    let power_mode = power_mode_rx.borrow().clone();
     let assignments = assignments_rx.borrow().clone();
     let power = *power_rx.borrow();
+    let power_mode = power_mode_rx.borrow();
     let active_slot = power_mode.active_slot(&assignments, power, slots);
     let effective_id = power_mode
         .effective_profile(&assignments, power, slots)
@@ -321,12 +328,13 @@ pub fn spawn_power_mode_signal_watcher(
     slots: PowerProfilesConfig,
     mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let _ = power_mode_rx.borrow_and_update();
-        let _ = assignments_rx.borrow_and_update();
-        let _ = power_rx.borrow_and_update();
-        let mut last = snapshot_power_mode_pair(&power_mode_rx, &assignments_rx, &power_rx, &slots);
+    // Capture initial baseline synchronously so updates immediately after spawn are never dropped.
+    let _ = power_mode_rx.borrow_and_update();
+    let _ = assignments_rx.borrow_and_update();
+    let _ = power_rx.borrow_and_update();
+    let mut last = resolve_power_mode_pair(&power_mode_rx, &assignments_rx, &power_rx, &slots);
 
+    tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = shutdown_rx.recv() => break,
@@ -348,7 +356,7 @@ pub fn spawn_power_mode_signal_watcher(
             }
 
             let current =
-                snapshot_power_mode_pair(&power_mode_rx, &assignments_rx, &power_rx, &slots);
+                resolve_power_mode_pair(&power_mode_rx, &assignments_rx, &power_rx, &slots);
             if current == last {
                 continue;
             }

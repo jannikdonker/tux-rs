@@ -25,6 +25,7 @@ pub struct ProfileInterface {
     power_rx: watch::Receiver<crate::power_monitor::PowerState>,
     daemon_config: Arc<std::sync::RwLock<crate::config::DaemonConfig>>,
     power_mode_rx: watch::Receiver<PowerModeState>,
+    slots: PowerProfilesConfig,
     power_profiles_enabled: bool,
 }
 
@@ -46,39 +47,32 @@ impl ProfileInterface {
             power_rx,
             daemon_config,
             power_mode_rx,
+            slots: PowerProfilesConfig::default(),
             power_profiles_enabled: false,
         }
     }
 
-    /// Attach the desktop power-mode watch channel and enabled flag.
+    /// Attach the desktop power-mode watch channel, slot mapping, and active flag.
     pub fn with_power_mode(
         mut self,
         power_mode_rx: watch::Receiver<PowerModeState>,
+        slots: PowerProfilesConfig,
         enabled: bool,
     ) -> Self {
         self.power_mode_rx = power_mode_rx;
+        self.slots = slots;
         self.power_profiles_enabled = enabled;
         self
     }
 
-    /// Compute `(active_slot, effective_profile_id, power_mode_snapshot, slots)`
-    /// sequentially so no two `watch::Ref` borrows overlap.
-    fn resolve_power_mode_snapshot(&self) -> (String, String, PowerModeState, PowerProfilesConfig) {
-        let slots = self
-            .daemon_config
-            .read()
-            .map(|c| c.power_profiles.clone())
-            .unwrap_or_default();
-        let assignments = self.assignments_rx.borrow().clone();
-        let power = *self.power_rx.borrow();
-        let power_mode = self.power_mode_rx.borrow().clone();
-        let active_slot = power_mode
-            .active_slot(&assignments, power, &slots)
-            .to_string();
-        let effective_id = power_mode
-            .effective_profile(&assignments, power, &slots)
-            .to_string();
-        (active_slot, effective_id, power_mode, slots)
+    fn effective_profile_id(&self) -> String {
+        super::resolve_power_mode_pair(
+            &self.power_mode_rx,
+            &self.assignments_rx,
+            &self.power_rx,
+            &self.slots,
+        )
+        .1
     }
 
     /// Core logic for setting the active profile — used by D-Bus method and tests.
@@ -198,8 +192,7 @@ impl ProfileInterface {
 
         // If the updated profile is currently active (respecting holds and
         // overrides), re-apply it to hardware by nudging the assignments watcher.
-        let (_slot, effective_id, _pm, _slots) = self.resolve_power_mode_snapshot();
-        if effective_id == id {
+        if self.effective_profile_id() == id {
             // send_modify with identity triggers changed() notification.
             self.assignments_tx.send_modify(|_| {});
         }
@@ -253,8 +246,13 @@ impl ProfileInterface {
 
     /// Get the desktop power mode state (slots, active override, and holds) as TOML.
     fn get_power_mode_state(&self) -> zbus::fdo::Result<String> {
-        let (active_slot, effective_profile_id, power_mode, slots) =
-            self.resolve_power_mode_snapshot();
+        let (active_slot, effective_profile_id) = super::resolve_power_mode_pair(
+            &self.power_mode_rx,
+            &self.assignments_rx,
+            &self.power_rx,
+            &self.slots,
+        );
+        let power_mode = self.power_mode_rx.borrow();
         let holds = power_mode
             .holds()
             .iter()
@@ -266,12 +264,12 @@ impl ProfileInterface {
             .collect();
         let resp = PowerModeStateResponse {
             enabled: self.power_profiles_enabled,
-            active_slot,
+            active_slot: active_slot.to_string(),
             effective_profile_id,
             manual_override: power_mode.manual_override().map(|s| s.as_str().to_string()),
-            power_saver: slots.power_saver,
-            balanced: slots.balanced,
-            performance: slots.performance,
+            power_saver: self.slots.power_saver.clone(),
+            balanced: self.slots.balanced.clone(),
+            performance: self.slots.performance.clone(),
             holds,
         };
         toml::to_string(&resp).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
@@ -625,7 +623,7 @@ brightness = 50
             power_rx,
             daemon_config,
         )
-        .with_power_mode(pm_rx, true);
+        .with_power_mode(pm_rx, PowerProfilesConfig::default(), true);
 
         let resp: PowerModeStateResponse =
             toml::from_str(&iface.get_power_mode_state().unwrap()).unwrap();
@@ -660,9 +658,13 @@ brightness = 50
             None,
         ));
         let (_power_tx, power_rx) = watch::channel(crate::power_monitor::PowerState::Ac);
-        let mut cfg = crate::config::DaemonConfig::default();
-        cfg.power_profiles.balanced = "custom1".into();
-        let daemon_config = Arc::new(std::sync::RwLock::new(cfg));
+        let daemon_config = Arc::new(std::sync::RwLock::new(
+            crate::config::DaemonConfig::default(),
+        ));
+        let slots = PowerProfilesConfig {
+            balanced: "custom1".into(),
+            ..PowerProfilesConfig::default()
+        };
 
         let mut pm = PowerModeState::new();
         pm.set_override(crate::power_mode::PowerProfileSlot::Balanced);
@@ -676,11 +678,13 @@ brightness = 50
             power_rx,
             daemon_config,
         )
-        .with_power_mode(pm_rx, true);
+        .with_power_mode(pm_rx, slots, true);
 
-        let create_toml = r#"
-id = "custom1"
-name = "Balanced Custom"
+        let make_custom = |id: &str, brightness: u8| {
+            format!(
+                r#"
+id = "{id}"
+name = "Custom {id}"
 description = "Test"
 is_default = false
 
@@ -696,17 +700,31 @@ governor = "powersave"
 no_turbo = false
 
 [keyboard]
-brightness = 30
+brightness = {brightness}
 
 [display]
 
 [charging]
-"#;
-        iface.create_profile(create_toml).unwrap();
-        assert!(!assignments_rx.has_changed().unwrap());
+"#
+            )
+        };
+        iface.create_profile(&make_custom("custom1", 30)).unwrap();
+        iface.create_profile(&make_custom("custom_ac", 30)).unwrap();
+        iface.set_active_profile_inner("custom_ac", "ac").unwrap();
+        let _ = assignments_rx.borrow_and_update();
 
-        let update_toml = create_toml.replace("brightness = 30", "brightness = 60");
-        iface.update_profile("custom1", &update_toml).unwrap();
+        // Updating the overridden profile nudges assignments_rx.
+        iface
+            .update_profile("custom1", &make_custom("custom1", 60))
+            .unwrap();
         assert!(assignments_rx.has_changed().unwrap());
+
+        // Clear seen state, then update the underlying (non-effective) AC profile:
+        // must NOT nudge while balanced override is active.
+        let _ = assignments_rx.borrow_and_update();
+        iface
+            .update_profile("custom_ac", &make_custom("custom_ac", 80))
+            .unwrap();
+        assert!(!assignments_rx.has_changed().unwrap());
     }
 }

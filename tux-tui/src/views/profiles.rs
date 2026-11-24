@@ -449,4 +449,31 @@ mod tests {
         let text = buffer_text(terminal.backend());
         assert!(!text.contains("Desktop Power Mode"), "{text}");
     }
+
+    #[test]
+    fn render_narrow_boundary_with_long_hold() {
+        let pm = tux_core::dbus_types::PowerModeStateResponse {
+            enabled: true,
+            active_slot: "power-saver".into(),
+            effective_profile_id: "__max_energy_save__".into(),
+            manual_override: None,
+            power_saver: "__max_energy_save__".into(),
+            balanced: "__office__".into(),
+            performance: "__high_performance__".into(),
+            holds: vec![tux_core::dbus_types::PowerModeHoldInfo {
+                slot: "power-saver".into(),
+                reason: "Critically low battery remaining for long session".into(),
+                application_id: "org.gnome.SettingsDaemon.Power".into(),
+            }],
+        };
+        let state = base_state_with_power_mode(pm);
+        let backend = ratatui::backend::TestBackend::new(40, 12);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| super::render(f, f.area(), &state))
+            .unwrap();
+        let text = buffer_text(terminal.backend());
+        assert!(text.contains("Desktop Power Mode"), "{text}");
+        assert!(text.contains("Hold:"), "{text}");
+    }
 }

@@ -366,6 +366,10 @@ impl TestDaemon {
         if let Some(handle) = self.engine_handle.take() {
             let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), handle).await;
         }
+        let _ = self
+            .connection
+            .release_name("com.tuxedocomputers.tccd")
+            .await;
     }
 }
 

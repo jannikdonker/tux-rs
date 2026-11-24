@@ -763,5 +763,47 @@ async fn power_mode_state_signal_and_active_profile_name() {
         "High Performance"
     );
 
+    // power-saver hold beats performance hold.
+    daemon.power_mode_tx.send_modify(|pm| {
+        let cookie = pm
+            .hold(
+                PowerProfileSlot::PowerSaver,
+                "low battery",
+                "org.gnome.SettingsDaemon.Power",
+                ":1.100",
+            )
+            .unwrap();
+        assert!(cookie > 0);
+    });
+    let sig3 = tokio::time::timeout(Duration::from_secs(2), signals.next())
+        .await
+        .expect("timed out waiting for PowerModeChanged on power-saver hold")
+        .expect("signal stream ended");
+    let args3 = sig3.args().unwrap();
+    assert_eq!(args3.active_slot, "power-saver");
+    assert_eq!(args3.effective_profile_id, "__max_energy_save__");
+
+    // Power transition + clearing manual override + releasing all holds falls back
+    // to the battery assignment (__quiet__ -> unmapped -> "custom" slot).
+    daemon
+        .power_tx
+        .send(tux_daemon::power_monitor::PowerState::Battery)
+        .unwrap();
+    daemon.power_mode_tx.send_modify(|pm| {
+        pm.release_all();
+        assert!(pm.clear_override_on_power_change());
+    });
+    let sig4 = tokio::time::timeout(Duration::from_secs(2), signals.next())
+        .await
+        .expect("timed out waiting for PowerModeChanged after hold release on battery")
+        .expect("signal stream ended");
+    let args4 = sig4.args().unwrap();
+    assert_eq!(args4.active_slot, "custom");
+    assert_eq!(args4.effective_profile_id, "__quiet__");
+    assert_eq!(
+        system_proxy.get_active_profile_name().await.unwrap(),
+        "Quiet"
+    );
+
     daemon.stop().await;
 }

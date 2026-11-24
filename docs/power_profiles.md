@@ -9,7 +9,7 @@ When enabled, `tux-daemon` registers both standard desktop D-Bus names on the sy
 - `org.freedesktop.UPower.PowerProfiles` at `/org/freedesktop/UPower/PowerProfiles`
 - `net.hadess.PowerProfiles` at `/net/hadess/PowerProfiles` (legacy alias)
 
-Each of the three desktop slots (`power-saver`, `balanced`, `performance`) maps to a `tux-daemon` profile ID configured under `[power_profiles]` in `/etc/tux-daemon/config.toml`. Switching a slot applies the full mapped `TuxProfile` (fan curve, CPU governor, EPP, turbo, RAPL TDP limits, GPU cTGP offset, keyboard backlight, display brightness, charging settings).
+Each of the three desktop slots (`power-saver`, `balanced`, `performance`) maps to a `tux-daemon` profile ID configured under `[power_profiles]` in `/etc/tux-daemon/config.toml`. Switching a slot applies the full mapped `TuxProfile` (fan curve, CPU governor, EPP, turbo, TDP limits, GPU cTGP offset, keyboard backlight, display brightness, charging settings).
 
 ## Precedence & Lifecycle
 
@@ -20,7 +20,7 @@ active hold (power-saver > performance) > manual override > [profiles] AC/batter
 ```
 
 - **AC/battery auto-switching stays primary**: On startup or on any AC/battery transition, any manual desktop override is cleared so `[profiles].ac_profile` / `[profiles].battery_profile` take over cleanly.
-- **Manual override**: Selecting a mode in GNOME/KDE or via `powerprofilesctl set <slot>` temporarily overrides the current power state's assignment until the next AC/battery switch (or until overwritten). Selecting an active profile releases all holds and emits `ProfileReleased`, matching `power-profiles-daemon` behavior.
+- **Manual override**: Selecting a mode over `PowerProfiles` (in GNOME/KDE or via `powerprofilesctl set <slot>`) temporarily overrides the current power state's assignment until the next AC/battery switch (or until overwritten). Selecting a mode over `PowerProfiles` also releases all holds and emits `ProfileReleased`, matching `power-profiles-daemon` behavior (`com.tuxedocomputers.tccd.Profile.SetActiveProfile` updates `[profiles]` assignments without releasing holds).
 - **Profile holds**: Applications (e.g. `gsd-power` low-battery saver or game launchers via `powerprofilesctl launch`) can acquire holds on `power-saver` or `performance` (`balanced` cannot be held). `power-saver` holds take precedence over `performance` holds. Holds survive AC/battery transitions (re-applying hardware settings for the new power state) and are automatically released if released explicitly (`ReleaseProfile`) or when the holding D-Bus client disconnects (`NameOwnerChanged`).
 - **Unmapped AC/battery profiles**: If `[profiles].ac_profile` or `battery_profile` is set to a custom profile not assigned to any slot, `GetPowerModeState` reports `active_slot = "custom"` (and `PowerProfiles.ActiveProfile` reports `"custom"` until overridden or held).
 
@@ -56,24 +56,24 @@ Only one daemon can own `org.freedesktop.UPower.PowerProfiles`. `tux-daemon` req
 
 ### systemd
 
-`dist/tux-daemon.service` declares `Conflicts=power-profiles-daemon.service` and `Before=power-profiles-daemon.service`, and `just deploy-daemon` warns if `power-profiles-daemon` is still unmasked and installs `dist/tux-daemon-power-profiles.conf` into `/usr/share/dbus-1/system.d/`.
+`dist/tux-daemon.service` declares `Conflicts=power-profiles-daemon.service` and `Before=power-profiles-daemon.service`, and `just deploy-daemon` warns if `power-profiles-daemon` is still unmasked and installs both `dist/com.tuxedocomputers.tccd.conf` and `dist/tux-daemon-power-profiles.conf` into `/etc/dbus-1/system.d/`.
 
 Mask `power-profiles-daemon` and deploy:
 
 ```sh
-just ppd-mask         # stops & masks power-profiles-daemon.service, reloads dbus
-just deploy-daemon    # installs binary, unit, D-Bus policies, and restarts tux-daemon
+just ppd-mask         # stops & masks power-profiles-daemon.service
+just deploy-daemon    # installs binary, unit, D-Bus policies, reloads dbus, and restarts tux-daemon
 ```
 
 To revert back to `power-profiles-daemon`:
 
 ```sh
-just ppd-restore      # unmasks & enables power-profiles-daemon.service
+just ppd-restore      # unmasks power-profiles-daemon.service
 ```
 
 ### dinit / runit
 
-Stop and disable `power-profiles-daemon` in your init system (`dinitctl` / `sv` + remove service symlink) and ensure `dist/tux-daemon-power-profiles.conf` is copied to `/usr/share/dbus-1/system.d/` and D-Bus configuration is reloaded (`dbus-send` / `SIGHUP` to `dbus-daemon`). On daemon startup, `power-profiles-daemon` must not be running.
+Stop and disable `power-profiles-daemon` in your init system (`dinitctl` / `sv` + remove service symlink) and ensure both `dist/com.tuxedocomputers.tccd.conf` and `dist/tux-daemon-power-profiles.conf` are copied to `/etc/dbus-1/system.d/` and D-Bus configuration is reloaded (`dbus-send` / `SIGHUP` to `dbus-daemon`). On daemon startup, `power-profiles-daemon` must not be running.
 
 ### NixOS
 
@@ -100,6 +100,9 @@ services.tux-daemon.powerProfiles.enable = false;
 powerprofilesctl list
 
 # 2. Switch modes and confirm CPU EPP updates
+# (Note: laptops with the AC EPP quirk, such as IBM15I10, force EPP to
+# `performance` while on AC power; per-profile EPP is observable on battery
+# or on non-quirked models.)
 powerprofilesctl set balanced
 cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference
 

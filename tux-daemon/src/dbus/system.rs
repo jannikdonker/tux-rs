@@ -158,12 +158,12 @@ impl SystemInterface {
     /// Get the effective active profile name for the current power state,
     /// respecting any desktop power-mode hold or manual override.
     fn get_active_profile_name(&self) -> zbus::fdo::Result<String> {
-        let assignments = self.assignments_rx.borrow().clone();
-        let power = *self.power_rx.borrow();
-        let power_mode = self.power_mode_rx.borrow().clone();
-        let profile_id = power_mode
-            .effective_profile(&assignments, power, &self.slots)
-            .to_string();
+        let (_, profile_id) = super::resolve_power_mode_pair(
+            &self.power_mode_rx,
+            &self.assignments_rx,
+            &self.power_rx,
+            &self.slots,
+        );
         // Look up the profile name from the store.
         let store = self
             .store
@@ -1003,7 +1003,7 @@ mod tests {
             )
             .unwrap();
         });
-        // power-saver was only manual override, so performance hold (__gaming__ / "High Performance") wins.
+        // power-saver was only manual override, so performance hold (__high_performance__ / "High Performance") wins.
         assert_eq!(iface.get_active_profile_name().unwrap(), "High Performance");
     }
 }
