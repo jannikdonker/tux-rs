@@ -349,6 +349,14 @@ async fn hold_release_precedence_and_manual_override_emits_profile_released() {
         .await
         .unwrap();
     assert_eq!(upower.active_profile().await.unwrap(), "power-saver");
+    let changed_holds_two = tokio::time::timeout(Duration::from_secs(2), holds_stream.next())
+        .await
+        .expect("timed out waiting for 2-hold ActiveProfileHolds PropertiesChanged")
+        .expect("holds stream ended")
+        .get()
+        .await
+        .unwrap();
+    assert_eq!(changed_holds_two.len(), 2);
 
     let holds = upower.active_profile_holds().await.unwrap();
     assert_eq!(holds.len(), 2);
