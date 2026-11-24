@@ -28,7 +28,7 @@ reasoning = "Keep Stage 3 small; promote if it turns out to be trivial."
 
 [[task]]
 description = "Spawn auto_switch_loop with a kept-alive static PowerState::Ac sender when PowerStateMonitor::new(None) is unavailable."
-status = "pending"
+status = "done"
 priority = "medium"
 context = "Noticed in Stage 1 review (tux-daemon/src/main.rs): when PowerStateMonitor::new(None) fails (--mock or desktops without /sys/class/power_supply AC online), auto_switch_loop is not spawned."
-reasoning = "Needed in Stage 2 so ppd ActiveProfile switches and holds still apply in --mock and desktop environments."
+reasoning = "Needed in Stage 2 so ppd ActiveProfile switches and holds still apply in --mock and desktop environments. Completed in 1c2a648."

@@ -22,3 +22,18 @@
   `select!` power-transition race plus test/code nits (`448e3c4`).
 - `just check` (866 passed, 0 failed, 3 ignored) and `tcc-compat` clippy are green.
   See `worklog-1.md` for details. Awaiting confirmation to start Stage 2.
+
+## 2026-11-24 — Stage 2 (ppd-compatible D-Bus interface + packaging)
+
+- Added `tux-daemon/src/dbus/power_profiles.rs` serving `org.freedesktop.UPower.PowerProfiles`
+  and legacy `net.hadess.PowerProfiles` (`ActiveProfile`, `Profiles`, `ActiveProfileHolds`,
+  `HoldProfile`/`ReleaseProfile`, `ProfileReleased`, `PropertiesChanged`, `NameOwnerChanged`
+  disconnect cleanup, and graceful `DoNotQueue` back-off).
+- Wired service startup/shutdown and kept-alive static `PowerState::Ac` fallback in `main.rs`
+  (plus `--no-power-profiles` CLI flag).
+- Added D-Bus policy (`dist/tux-daemon-power-profiles.conf`), systemd/NixOS conflicts &
+  assertions, `Justfile` `ppd-mask`/`ppd-restore` recipes, and session-bus + `busctl` tests.
+- Completed parallel Stage 2 reviews (`review-2.md`) and fixed startup ordering, duplicate
+  `PropertiesChanged` on `Set`, NixOS `--no-power-profiles` wiring, and test gaps (`2e85004`).
+- `just check` (880 passed, 0 failed, 3 ignored) and `tcc-compat` clippy are green.
+  See `worklog-2.md` for details. Awaiting confirmation to start Stage 3.
