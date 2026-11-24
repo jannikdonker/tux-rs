@@ -14,6 +14,7 @@ use tux_daemon::fan_engine;
 use tux_daemon::gpu;
 use tux_daemon::hid;
 use tux_daemon::platform;
+use tux_daemon::power_mode::{PowerModeState, PowerProfileSlot};
 use tux_daemon::power_monitor::{PowerState, PowerStateMonitor};
 use tux_daemon::profile_apply::ProfileApplier;
 use tux_daemon::profile_store::ProfileStore;
@@ -223,10 +224,22 @@ async fn main() -> anyhow::Result<()> {
                 config.profiles.battery_profile
             );
         }
+        if config.power_profiles.enabled {
+            for slot in PowerProfileSlot::ALL {
+                let id = slot.profile_id(&config.power_profiles);
+                if store.get(id).is_none() {
+                    tracing::warn!(
+                        "configured power_profiles.{slot} profile '{id}' not found in store"
+                    );
+                }
+            }
+        }
     }
 
-    // 6b. Create profile assignments watch channel and applier.
+    // 6b. Create profile assignments + power mode watch channels.
     let (assignments_tx, assignments_rx) = watch::channel(config.profiles.clone());
+    let (power_mode_tx, power_mode_rx) = watch::channel(PowerModeState::default());
+    let power_mode_tx = Arc::new(power_mode_tx);
     // Keep a clone for the SIGHUP handler to trigger re-apply after profile reload.
     let reload_assignments_tx = assignments_tx.clone();
 
@@ -378,32 +391,40 @@ async fn main() -> anyhow::Result<()> {
     //     We detect the initial state inside the monitor to avoid a race.
     //     If power monitoring isn't available, use a static Ac state for D-Bus.
     let power_rx = match PowerStateMonitor::new(None) {
-        Ok((monitor, mut monitor_power_rx)) => {
+        Ok((monitor, monitor_power_rx)) => {
             // Apply the initial profile from the monitor's detected state.
             let initial_state = *monitor_power_rx.borrow();
-            let initial_profile_id = match initial_state {
-                PowerState::Battery => &config.profiles.battery_profile,
-                PowerState::Ac => &config.profiles.ac_profile,
-            };
-            {
+            let initial_profile_id = resolve_profile_id(
+                &assignments_rx,
+                &power_mode_rx,
+                &config.power_profiles,
+                initial_state,
+            );
+            let initial_applied = {
                 let store = profile_store.read().map_err(|e| {
                     anyhow::anyhow!("profile store lock poisoned during initial apply: {e}")
                 })?;
-                if let Some(profile) = store.get(initial_profile_id) {
+                if let Some(profile) = store.get(&initial_profile_id) {
                     if let Err(e) = applier.apply_on(profile, initial_state) {
                         error!("failed to apply initial profile '{initial_profile_id}': {e}");
+                        None
                     } else {
                         info!(
                             "applied initial profile '{}' (power: {:?})",
                             profile.name, initial_state
                         );
+                        Some(AppliedProfile {
+                            profile: profile.clone(),
+                            power: initial_state,
+                        })
                     }
                 } else {
                     tracing::warn!(
                         "initial profile '{initial_profile_id}' not found, using config defaults"
                     );
+                    None
                 }
-            }
+            };
 
             // Clone a receiver for D-Bus before moving into the auto-switch task.
             let dbus_power_rx = monitor_power_rx.clone();
@@ -414,19 +435,19 @@ async fn main() -> anyhow::Result<()> {
             });
 
             // Spawn the auto-switch handler.
-            let store = profile_store.clone();
-            let applier_for_switch = applier.clone();
-            let switch_assignments_rx = assignments_rx.clone();
+            let switch_deps = AutoSwitchDeps {
+                power_rx: monitor_power_rx,
+                assignments_rx: assignments_rx.clone(),
+                power_mode_tx: power_mode_tx.clone(),
+                power_mode_rx: power_mode_rx.clone(),
+                slots: config.power_profiles.clone(),
+                store: profile_store.clone(),
+                applier: applier.clone(),
+                last_applied: initial_applied,
+            };
             let switch_shutdown = shutdown_tx.subscribe();
             tokio::spawn(async move {
-                auto_switch_loop(
-                    &mut monitor_power_rx,
-                    switch_assignments_rx,
-                    &store,
-                    &applier_for_switch,
-                    switch_shutdown,
-                )
-                .await;
+                auto_switch_loop(switch_deps, switch_shutdown).await;
             });
             info!("power auto-switch enabled");
 
@@ -473,10 +494,12 @@ async fn main() -> anyhow::Result<()> {
         let store = profile_store.clone();
         let applier = applier.clone();
         let assignments_rx = assignments_rx.clone();
+        let power_mode_rx = power_mode_rx.clone();
+        let slots = config.power_profiles.clone();
         let power_rx = power_rx.clone();
         Box::new(move || {
             let state = *power_rx.borrow();
-            let profile_id = resolve_profile_id(&assignments_rx, state);
+            let profile_id = resolve_profile_id(&assignments_rx, &power_mode_rx, &slots, state);
             match store.read() {
                 Ok(store) => match store.get(&profile_id) {
                     Some(profile) => applier.reapply_power_limits(profile),
@@ -592,99 +615,170 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Run the auto-switch loop: listen for power state changes or assignment
-/// changes and apply the corresponding profile.
-async fn auto_switch_loop(
-    power_rx: &mut watch::Receiver<PowerState>,
-    mut assignments_rx: watch::Receiver<config::ProfileAssignments>,
-    store: &Arc<RwLock<ProfileStore>>,
-    applier: &ProfileApplier,
-    mut shutdown: broadcast::Receiver<()>,
-) {
+#[derive(Debug, Clone, PartialEq)]
+struct AppliedProfile {
+    profile: tux_core::profile::TuxProfile,
+    power: PowerState,
+}
+
+struct AutoSwitchDeps {
+    power_rx: watch::Receiver<PowerState>,
+    assignments_rx: watch::Receiver<config::ProfileAssignments>,
+    power_mode_tx: Arc<watch::Sender<PowerModeState>>,
+    power_mode_rx: watch::Receiver<PowerModeState>,
+    slots: config::PowerProfilesConfig,
+    store: Arc<RwLock<ProfileStore>>,
+    applier: Arc<ProfileApplier>,
+    last_applied: Option<AppliedProfile>,
+}
+
+/// Run the auto-switch loop: listen for power state, assignment, or power-mode
+/// changes and apply the effective profile when it or the power state changes.
+async fn auto_switch_loop(mut deps: AutoSwitchDeps, mut shutdown: broadcast::Receiver<()>) {
     let mut apply_count: u64 = 0;
     loop {
-        tokio::select! {
-            result = power_rx.changed() => {
+        let reason_prefix: &str = tokio::select! {
+            result = deps.power_rx.changed() => {
                 if result.is_err() {
                     return;
                 }
-                apply_count += 1;
-                let state = *power_rx.borrow();
-                let profile_id = resolve_profile_id(&assignments_rx, state);
-                tracing::debug!("auto_switch_loop: power_rx fired (apply #{apply_count}), state={state:?}, profile={profile_id}");
-                apply_profile_by_id(
-                    store,
-                    applier,
-                    &profile_id,
-                    state,
-                    &format!("power state → {state:?} (apply #{apply_count})"),
-                );
+                let state = *deps.power_rx.borrow_and_update();
+                if deps.power_mode_tx.send_if_modified(|m| m.clear_override_on_power_change()) {
+                    info!("cleared manual power mode override on power transition to {state:?}");
+                }
+                // Mark our own clear as seen so the loop does not self-wake.
+                let _ = deps.power_mode_rx.borrow_and_update();
+                "power state"
             }
-            result = assignments_rx.changed() => {
+            result = deps.assignments_rx.changed() => {
                 if result.is_err() {
                     return;
                 }
-                apply_count += 1;
-                let state = *power_rx.borrow();
-                let profile_id = resolve_profile_id(&assignments_rx, state);
-                tracing::debug!("auto_switch_loop: assignments_rx fired (apply #{apply_count}), state={state:?}, profile={profile_id}");
-                apply_profile_by_id(
-                    store,
-                    applier,
-                    &profile_id,
-                    state,
-                    &format!("assignment change (apply #{apply_count})"),
-                );
+                let _ = deps.assignments_rx.borrow_and_update();
+                "assignment change"
+            }
+            result = deps.power_mode_rx.changed() => {
+                if result.is_err() {
+                    return;
+                }
+                let _ = deps.power_mode_rx.borrow_and_update();
+                "power mode change"
             }
             _ = shutdown.recv() => {
                 return;
             }
+        };
+
+        let state = *deps.power_rx.borrow();
+        let profile_id = resolve_profile_id(
+            &deps.assignments_rx,
+            &deps.power_mode_rx,
+            &deps.slots,
+            state,
+        );
+
+        let profile = {
+            let Ok(store) = deps.store.read() else {
+                error!("profile store lock poisoned, cannot apply profile");
+                continue;
+            };
+            store.get(&profile_id).cloned()
+        };
+
+        let Some(profile) = profile else {
+            tracing::warn!(
+                "profile '{profile_id}' not found on {reason_prefix}, keeping current settings"
+            );
+            continue;
+        };
+
+        if deps
+            .last_applied
+            .as_ref()
+            .is_some_and(|last| last.power == state && last.profile == profile)
+        {
+            tracing::debug!(
+                "auto_switch_loop: {reason_prefix} left effective profile '{}' ({state:?}) unchanged, skipping apply",
+                profile.id
+            );
+            continue;
+        }
+
+        apply_count += 1;
+        let reason = format!("{reason_prefix} → {state:?} (apply #{apply_count})");
+        tracing::debug!(
+            "auto_switch_loop: {reason_prefix} fired (apply #{apply_count}), state={state:?}, profile={profile_id}"
+        );
+        if let Err(e) = deps.applier.apply_on(&profile, state) {
+            error!("failed to apply profile '{profile_id}' on {reason}: {e}");
+        } else {
+            info!("{reason}: applied profile '{}'", profile.name);
+            deps.last_applied = Some(AppliedProfile {
+                profile,
+                power: state,
+            });
         }
     }
 }
 
 fn resolve_profile_id(
     assignments_rx: &watch::Receiver<config::ProfileAssignments>,
+    power_mode_rx: &watch::Receiver<PowerModeState>,
+    slots: &config::PowerProfilesConfig,
     state: PowerState,
 ) -> String {
-    let assignments = assignments_rx.borrow().clone();
-    match state {
-        PowerState::Ac => assignments.ac_profile,
-        PowerState::Battery => assignments.battery_profile,
-    }
-}
-
-fn apply_profile_by_id(
-    store: &Arc<RwLock<ProfileStore>>,
-    applier: &ProfileApplier,
-    profile_id: &str,
-    power: PowerState,
-    reason: &str,
-) {
-    let Ok(store) = store.read() else {
-        error!("profile store lock poisoned, cannot apply profile");
-        return;
-    };
-    match store.get(profile_id) {
-        Some(profile) => {
-            if let Err(e) = applier.apply_on(profile, power) {
-                error!("failed to apply profile '{profile_id}' on {reason}: {e}");
-            } else {
-                info!("{reason}: applied profile '{}'", profile.name);
-            }
-        }
-        None => {
-            tracing::warn!(
-                "profile '{profile_id}' not found on {reason}, keeping current settings"
-            );
-        }
-    }
+    let assignments = assignments_rx.borrow();
+    let mode = power_mode_rx.borrow();
+    mode.effective_profile(&assignments, state, slots)
+        .to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tux_core::fan_curve::{FanConfig, FanMode};
+    use tux_core::profile::{GpuSettings, TuxProfile};
+    use tux_daemon::gpu::GpuPowerBackend;
+
+    struct CountingGpuBackend {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl GpuPowerBackend for CountingGpuBackend {
+        fn get_ctgp_offset(&self) -> std::io::Result<u8> {
+            Ok(0)
+        }
+
+        fn set_ctgp_offset(&self, _watts: u8) -> std::io::Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn ctgp_offset_max(&self) -> u8 {
+            25
+        }
+    }
+
+    fn custom_gpu_profile(id: &str, ctgp_offset: u8) -> TuxProfile {
+        TuxProfile {
+            id: id.to_string(),
+            name: format!("Test {id}"),
+            gpu: Some(GpuSettings {
+                ctgp_offset: Some(ctgp_offset),
+            }),
+            ..TuxProfile::default()
+        }
+    }
+
+    fn test_slots() -> config::PowerProfilesConfig {
+        config::PowerProfilesConfig {
+            enabled: true,
+            power_saver: "saver-gpu".to_string(),
+            balanced: "balanced-gpu".to_string(),
+            performance: "perf-gpu".to_string(),
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn auto_switch_ac_to_battery_applies_profile() {
@@ -706,21 +800,22 @@ mod tests {
         let (shutdown_tx, _) = broadcast::channel::<()>(1);
         let shutdown_rx = shutdown_tx.subscribe();
         let (_assignments_tx, assignments_rx) = watch::channel(assignments);
+        let (power_mode_tx, power_mode_rx) = watch::channel(PowerModeState::default());
 
-        let (power_tx, mut power_rx) = watch::channel(PowerState::Ac);
+        let (power_tx, power_rx) = watch::channel(PowerState::Ac);
 
-        let store2 = store.clone();
-        let applier2 = applier.clone();
-        let assignments_rx2 = assignments_rx.clone();
+        let deps = AutoSwitchDeps {
+            power_rx,
+            assignments_rx,
+            power_mode_tx: Arc::new(power_mode_tx),
+            power_mode_rx,
+            slots: config::PowerProfilesConfig::default(),
+            store,
+            applier,
+            last_applied: None,
+        };
         let handle = tokio::spawn(async move {
-            auto_switch_loop(
-                &mut power_rx,
-                assignments_rx2,
-                &store2,
-                &applier2,
-                shutdown_rx,
-            )
-            .await;
+            auto_switch_loop(deps, shutdown_rx).await;
         });
 
         power_tx.send(PowerState::Battery).unwrap();
@@ -757,21 +852,22 @@ mod tests {
         let (shutdown_tx, _) = broadcast::channel::<()>(1);
         let shutdown_rx = shutdown_tx.subscribe();
         let (_assignments_tx, assignments_rx) = watch::channel(assignments);
+        let (power_mode_tx, power_mode_rx) = watch::channel(PowerModeState::default());
 
-        let (power_tx, mut power_rx) = watch::channel(PowerState::Ac);
+        let (power_tx, power_rx) = watch::channel(PowerState::Ac);
 
-        let store2 = store.clone();
-        let applier2 = applier.clone();
-        let assignments_rx2 = assignments_rx.clone();
+        let deps = AutoSwitchDeps {
+            power_rx,
+            assignments_rx,
+            power_mode_tx: Arc::new(power_mode_tx),
+            power_mode_rx,
+            slots: config::PowerProfilesConfig::default(),
+            store,
+            applier,
+            last_applied: None,
+        };
         let handle = tokio::spawn(async move {
-            auto_switch_loop(
-                &mut power_rx,
-                assignments_rx2,
-                &store2,
-                &applier2,
-                shutdown_rx,
-            )
-            .await;
+            auto_switch_loop(deps, shutdown_rx).await;
         });
 
         power_tx.send(PowerState::Battery).unwrap();
@@ -804,21 +900,22 @@ mod tests {
         let (shutdown_tx, _) = broadcast::channel::<()>(1);
         let shutdown_rx = shutdown_tx.subscribe();
         let (_assignments_tx, assignments_rx) = watch::channel(assignments);
+        let (power_mode_tx, power_mode_rx) = watch::channel(PowerModeState::default());
 
-        let (power_tx, mut power_rx) = watch::channel(PowerState::Battery);
+        let (power_tx, power_rx) = watch::channel(PowerState::Battery);
 
-        let store2 = store.clone();
-        let applier2 = applier.clone();
-        let assignments_rx2 = assignments_rx.clone();
+        let deps = AutoSwitchDeps {
+            power_rx,
+            assignments_rx,
+            power_mode_tx: Arc::new(power_mode_tx),
+            power_mode_rx,
+            slots: config::PowerProfilesConfig::default(),
+            store,
+            applier,
+            last_applied: None,
+        };
         let handle = tokio::spawn(async move {
-            auto_switch_loop(
-                &mut power_rx,
-                assignments_rx2,
-                &store2,
-                &applier2,
-                shutdown_rx,
-            )
-            .await;
+            auto_switch_loop(deps, shutdown_rx).await;
         });
 
         power_tx.send(PowerState::Ac).unwrap();
@@ -854,21 +951,22 @@ mod tests {
         let (shutdown_tx, _) = broadcast::channel::<()>(1);
         let shutdown_rx = shutdown_tx.subscribe();
         let (assignments_tx, assignments_rx) = watch::channel(assignments);
+        let (power_mode_tx, power_mode_rx) = watch::channel(PowerModeState::default());
 
-        let (_power_tx, mut power_rx) = watch::channel(PowerState::Ac);
+        let (_power_tx, power_rx) = watch::channel(PowerState::Ac);
 
-        let store2 = store.clone();
-        let applier2 = applier.clone();
-        let assignments_rx2 = assignments_rx.clone();
+        let deps = AutoSwitchDeps {
+            power_rx,
+            assignments_rx,
+            power_mode_tx: Arc::new(power_mode_tx),
+            power_mode_rx,
+            slots: config::PowerProfilesConfig::default(),
+            store,
+            applier,
+            last_applied: None,
+        };
         let handle = tokio::spawn(async move {
-            auto_switch_loop(
-                &mut power_rx,
-                assignments_rx2,
-                &store2,
-                &applier2,
-                shutdown_rx,
-            )
-            .await;
+            auto_switch_loop(deps, shutdown_rx).await;
         });
 
         // config_rx starts with default config = the __default_ac__ profile's config.
@@ -885,6 +983,379 @@ mod tests {
         // Max Energy Save has min_speed_percent=0, mode=CustomCurve
         assert_eq!(config.mode, FanMode::CustomCurve);
         assert_eq!(config.min_speed_percent, 0);
+
+        shutdown_tx.send(()).unwrap();
+        let _ = tokio::time::timeout(tokio::time::Duration::from_secs(1), handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_switch_override_applies_and_clears_on_power_change_without_double_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store_inner = ProfileStore::new(dir.path()).unwrap();
+        let saver = custom_gpu_profile("saver-gpu", 5);
+        let balanced = custom_gpu_profile("balanced-gpu", 10);
+        let perf = custom_gpu_profile("perf-gpu", 20);
+        store_inner.create(saver.clone()).unwrap();
+        store_inner.create(balanced.clone()).unwrap();
+        store_inner.create(perf).unwrap();
+        let store = Arc::new(RwLock::new(store_inner));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gpu_backend: Arc<dyn GpuPowerBackend> = Arc::new(CountingGpuBackend {
+            calls: calls.clone(),
+        });
+        let (config_tx, _config_rx) = watch::channel(FanConfig::default());
+        let applier = Arc::new(ProfileApplier::new(
+            config_tx,
+            None,
+            None,
+            None,
+            Some(gpu_backend),
+            vec![],
+            None,
+        ));
+
+        let assignments = config::ProfileAssignments {
+            ac_profile: "balanced-gpu".to_string(),
+            battery_profile: "saver-gpu".to_string(),
+        };
+        let (shutdown_tx, _) = broadcast::channel::<()>(1);
+        let shutdown_rx = shutdown_tx.subscribe();
+        let (_assignments_tx, assignments_rx) = watch::channel(assignments);
+        let (power_mode_tx, power_mode_rx) = watch::channel(PowerModeState::default());
+        let power_mode_tx = Arc::new(power_mode_tx);
+        let (power_tx, power_rx) = watch::channel(PowerState::Ac);
+
+        let deps = AutoSwitchDeps {
+            power_rx,
+            assignments_rx,
+            power_mode_tx: power_mode_tx.clone(),
+            power_mode_rx: power_mode_rx.clone(),
+            slots: test_slots(),
+            store,
+            applier,
+            last_applied: Some(AppliedProfile {
+                profile: balanced,
+                power: PowerState::Ac,
+            }),
+        };
+        let handle = tokio::spawn(async move {
+            auto_switch_loop(deps, shutdown_rx).await;
+        });
+
+        // Manual override to performance applies once.
+        power_mode_tx.send_modify(|m| {
+            m.set_override(PowerProfileSlot::Performance);
+        });
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Transitioning AC -> Battery clears the override and applies battery profile once
+        // (must not self-wake for a second apply).
+        power_tx.send(PowerState::Battery).unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(power_mode_rx.borrow().manual_override(), None);
+
+        shutdown_tx.send(()).unwrap();
+        let _ = tokio::time::timeout(tokio::time::Duration::from_secs(1), handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_switch_hold_precedence_and_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store_inner = ProfileStore::new(dir.path()).unwrap();
+        let saver = custom_gpu_profile("saver-gpu", 5);
+        let balanced = custom_gpu_profile("balanced-gpu", 10);
+        let perf = custom_gpu_profile("perf-gpu", 20);
+        store_inner.create(saver).unwrap();
+        store_inner.create(balanced.clone()).unwrap();
+        store_inner.create(perf).unwrap();
+        let store = Arc::new(RwLock::new(store_inner));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gpu_backend: Arc<dyn GpuPowerBackend> = Arc::new(CountingGpuBackend {
+            calls: calls.clone(),
+        });
+        let (config_tx, _config_rx) = watch::channel(FanConfig::default());
+        let applier = Arc::new(ProfileApplier::new(
+            config_tx,
+            None,
+            None,
+            None,
+            Some(gpu_backend),
+            vec![],
+            None,
+        ));
+
+        let assignments = config::ProfileAssignments {
+            ac_profile: "balanced-gpu".to_string(),
+            battery_profile: "saver-gpu".to_string(),
+        };
+        let (shutdown_tx, _) = broadcast::channel::<()>(1);
+        let shutdown_rx = shutdown_tx.subscribe();
+        let (_assignments_tx, assignments_rx) = watch::channel(assignments);
+        let (power_mode_tx, power_mode_rx) = watch::channel(PowerModeState::default());
+        let power_mode_tx = Arc::new(power_mode_tx);
+        let (_power_tx, power_rx) = watch::channel(PowerState::Ac);
+
+        let deps = AutoSwitchDeps {
+            power_rx,
+            assignments_rx,
+            power_mode_tx: power_mode_tx.clone(),
+            power_mode_rx,
+            slots: test_slots(),
+            store,
+            applier,
+            last_applied: Some(AppliedProfile {
+                profile: balanced,
+                power: PowerState::Ac,
+            }),
+        };
+        let handle = tokio::spawn(async move {
+            auto_switch_loop(deps, shutdown_rx).await;
+        });
+
+        // 1. Add power-saver hold -> applies saver-gpu (count = 1).
+        let mut saver_cookie = 0;
+        power_mode_tx.send_modify(|m| {
+            saver_cookie = m
+                .hold(PowerProfileSlot::PowerSaver, "low bat", "gsd", ":1.1")
+                .unwrap();
+        });
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Add performance hold while power-saver is active -> no extra apply (still 1).
+        let mut perf_cookie = 0;
+        power_mode_tx.send_modify(|m| {
+            perf_cookie = m
+                .hold(PowerProfileSlot::Performance, "game", "steam", ":1.2")
+                .unwrap();
+        });
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. Release power-saver -> falls back to performance hold -> applies perf-gpu (count = 2).
+        power_mode_tx.send_modify(|m| {
+            m.release(saver_cookie);
+        });
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 4. Release performance -> restores AC assignment balanced-gpu (count = 3).
+        power_mode_tx.send_modify(|m| {
+            m.release(perf_cookie);
+        });
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        shutdown_tx.send(()).unwrap();
+        let _ = tokio::time::timeout(tokio::time::Duration::from_secs(1), handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_switch_hold_survives_power_transition_and_reapplies_for_new_power_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store_inner = ProfileStore::new(dir.path()).unwrap();
+        let saver = custom_gpu_profile("saver-gpu", 5);
+        let balanced = custom_gpu_profile("balanced-gpu", 10);
+        let perf = custom_gpu_profile("perf-gpu", 20);
+        store_inner.create(saver).unwrap();
+        store_inner.create(balanced.clone()).unwrap();
+        store_inner.create(perf).unwrap();
+        let store = Arc::new(RwLock::new(store_inner));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gpu_backend: Arc<dyn GpuPowerBackend> = Arc::new(CountingGpuBackend {
+            calls: calls.clone(),
+        });
+        let (config_tx, _config_rx) = watch::channel(FanConfig::default());
+        let applier = Arc::new(ProfileApplier::new(
+            config_tx,
+            None,
+            None,
+            None,
+            Some(gpu_backend),
+            vec![],
+            None,
+        ));
+
+        let assignments = config::ProfileAssignments {
+            ac_profile: "balanced-gpu".to_string(),
+            battery_profile: "saver-gpu".to_string(),
+        };
+        let (shutdown_tx, _) = broadcast::channel::<()>(1);
+        let shutdown_rx = shutdown_tx.subscribe();
+        let (_assignments_tx, assignments_rx) = watch::channel(assignments);
+        let (power_mode_tx, power_mode_rx) = watch::channel(PowerModeState::default());
+        let power_mode_tx = Arc::new(power_mode_tx);
+        let (power_tx, power_rx) = watch::channel(PowerState::Ac);
+
+        let deps = AutoSwitchDeps {
+            power_rx,
+            assignments_rx,
+            power_mode_tx: power_mode_tx.clone(),
+            power_mode_rx: power_mode_rx.clone(),
+            slots: test_slots(),
+            store,
+            applier,
+            last_applied: Some(AppliedProfile {
+                profile: balanced,
+                power: PowerState::Ac,
+            }),
+        };
+        let handle = tokio::spawn(async move {
+            auto_switch_loop(deps, shutdown_rx).await;
+        });
+
+        power_mode_tx.send_modify(|m| {
+            m.hold(PowerProfileSlot::Performance, "compile", "cargo", ":1.3")
+                .unwrap();
+        });
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // AC -> Battery keeps the hold active and re-applies once for PowerState::Battery.
+        power_tx.send(PowerState::Battery).unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(power_mode_rx.borrow().holds().len(), 1);
+
+        shutdown_tx.send(()).unwrap();
+        let _ = tokio::time::timeout(tokio::time::Duration::from_secs(1), handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_switch_skips_apply_when_effective_profile_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store_inner = ProfileStore::new(dir.path()).unwrap();
+        let saver = custom_gpu_profile("saver-gpu", 5);
+        let balanced = custom_gpu_profile("balanced-gpu", 10);
+        let perf = custom_gpu_profile("perf-gpu", 20);
+        store_inner.create(saver).unwrap();
+        store_inner.create(balanced.clone()).unwrap();
+        store_inner.create(perf).unwrap();
+        let store = Arc::new(RwLock::new(store_inner));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gpu_backend: Arc<dyn GpuPowerBackend> = Arc::new(CountingGpuBackend {
+            calls: calls.clone(),
+        });
+        let (config_tx, _config_rx) = watch::channel(FanConfig::default());
+        let applier = Arc::new(ProfileApplier::new(
+            config_tx,
+            None,
+            None,
+            None,
+            Some(gpu_backend),
+            vec![],
+            None,
+        ));
+
+        let assignments = config::ProfileAssignments {
+            ac_profile: "balanced-gpu".to_string(),
+            battery_profile: "saver-gpu".to_string(),
+        };
+        let (shutdown_tx, _) = broadcast::channel::<()>(1);
+        let shutdown_rx = shutdown_tx.subscribe();
+        let (assignments_tx, assignments_rx) = watch::channel(assignments);
+        let (power_mode_tx, power_mode_rx) = watch::channel(PowerModeState::default());
+        let power_mode_tx = Arc::new(power_mode_tx);
+        let (_power_tx, power_rx) = watch::channel(PowerState::Ac);
+
+        let deps = AutoSwitchDeps {
+            power_rx,
+            assignments_rx,
+            power_mode_tx: power_mode_tx.clone(),
+            power_mode_rx,
+            slots: test_slots(),
+            store,
+            applier,
+            last_applied: Some(AppliedProfile {
+                profile: balanced,
+                power: PowerState::Ac,
+            }),
+        };
+        let handle = tokio::spawn(async move {
+            auto_switch_loop(deps, shutdown_rx).await;
+        });
+
+        // Changing battery assignment while on AC should not re-apply.
+        assignments_tx.send_modify(|a| a.battery_profile = "perf-gpu".to_string());
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Selecting Balanced override when balanced-gpu is already active should not re-apply.
+        power_mode_tx.send_modify(|m| {
+            m.set_override(PowerProfileSlot::Balanced);
+        });
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        shutdown_tx.send(()).unwrap();
+        let _ = tokio::time::timeout(tokio::time::Duration::from_secs(1), handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_switch_reapplies_when_active_profile_contents_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store_inner = ProfileStore::new(dir.path()).unwrap();
+        let balanced = custom_gpu_profile("balanced-gpu", 10);
+        store_inner.create(balanced.clone()).unwrap();
+        let store = Arc::new(RwLock::new(store_inner));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gpu_backend: Arc<dyn GpuPowerBackend> = Arc::new(CountingGpuBackend {
+            calls: calls.clone(),
+        });
+        let (config_tx, _config_rx) = watch::channel(FanConfig::default());
+        let applier = Arc::new(ProfileApplier::new(
+            config_tx,
+            None,
+            None,
+            None,
+            Some(gpu_backend),
+            vec![],
+            None,
+        ));
+
+        let assignments = config::ProfileAssignments {
+            ac_profile: "balanced-gpu".to_string(),
+            battery_profile: "balanced-gpu".to_string(),
+        };
+        let (shutdown_tx, _) = broadcast::channel::<()>(1);
+        let shutdown_rx = shutdown_tx.subscribe();
+        let (assignments_tx, assignments_rx) = watch::channel(assignments);
+        let (power_mode_tx, power_mode_rx) = watch::channel(PowerModeState::default());
+        let (_power_tx, power_rx) = watch::channel(PowerState::Ac);
+
+        let deps = AutoSwitchDeps {
+            power_rx,
+            assignments_rx,
+            power_mode_tx: Arc::new(power_mode_tx),
+            power_mode_rx,
+            slots: test_slots(),
+            store: store.clone(),
+            applier,
+            last_applied: Some(AppliedProfile {
+                profile: balanced,
+                power: PowerState::Ac,
+            }),
+        };
+        let handle = tokio::spawn(async move {
+            auto_switch_loop(deps, shutdown_rx).await;
+        });
+
+        // Mutate profile contents in store and nudge assignments watcher (like update_profile / SIGHUP).
+        {
+            let mut s = store.write().unwrap();
+            s.update("balanced-gpu", custom_gpu_profile("balanced-gpu", 15))
+                .unwrap();
+        }
+        assignments_tx.send_modify(|_| {});
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         shutdown_tx.send(()).unwrap();
         let _ = tokio::time::timeout(tokio::time::Duration::from_secs(1), handle).await;
