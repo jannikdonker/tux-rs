@@ -9,6 +9,7 @@ pub mod fan_engine;
 pub mod gpu;
 pub mod hid;
 pub mod platform;
+pub mod power_mode;
 pub mod power_monitor;
 pub mod profile_apply;
 pub mod profile_store;

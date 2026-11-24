@@ -48,6 +48,20 @@ impl Default for PowerProfilesConfig {
     }
 }
 
+impl PowerProfilesConfig {
+    /// Return the slot mapped to `profile_id`, if any.
+    /// Checks `power_saver`, then `balanced`, then `performance`.
+    pub fn slot_for_profile(
+        &self,
+        profile_id: &str,
+    ) -> Option<crate::power_mode::PowerProfileSlot> {
+        use crate::power_mode::PowerProfileSlot;
+        PowerProfileSlot::ALL
+            .into_iter()
+            .find(|slot| slot.profile_id(self) == profile_id)
+    }
+}
+
 /// Profile assignment for AC/battery auto-switching.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
