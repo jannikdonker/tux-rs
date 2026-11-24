@@ -390,76 +390,74 @@ async fn main() -> anyhow::Result<()> {
 
     // 6c. Start power state monitor and auto-switch task.
     //     We detect the initial state inside the monitor to avoid a race.
-    //     If power monitoring isn't available, use a static Ac state for D-Bus.
-    let power_rx = match PowerStateMonitor::new(None) {
-        Ok((monitor, monitor_power_rx)) => {
-            // Apply the initial profile from the monitor's detected state.
-            let initial_state = *monitor_power_rx.borrow();
-            let initial_profile_id = resolve_profile_id(
-                &assignments_rx,
-                &power_mode_rx,
-                &config.power_profiles,
-                initial_state,
-            );
-            let initial_applied = {
-                let store = profile_store.read().map_err(|e| {
-                    anyhow::anyhow!("profile store lock poisoned during initial apply: {e}")
-                })?;
-                if let Some(profile) = store.get(&initial_profile_id) {
-                    if let Err(e) = applier.apply_on(profile, initial_state) {
-                        error!("failed to apply initial profile '{initial_profile_id}': {e}");
-                        None
-                    } else {
-                        info!(
-                            "applied initial profile '{}' (power: {:?})",
-                            profile.name, initial_state
-                        );
-                        Some(AppliedProfile {
-                            profile: profile.clone(),
-                            power: initial_state,
-                        })
-                    }
-                } else {
-                    tracing::warn!(
-                        "initial profile '{initial_profile_id}' not found, using config defaults"
-                    );
-                    None
-                }
-            };
-
-            // Clone a receiver for D-Bus before moving into the auto-switch task.
-            let dbus_power_rx = monitor_power_rx.clone();
-
+    //     If power monitoring isn't available, fall back to a kept-alive static Ac state
+    //     so profile switches (e.g. via GNOME power profiles) still apply.
+    let (monitor_power_rx, _static_power_tx) = match PowerStateMonitor::new(None) {
+        Ok((monitor, rx)) => {
             let monitor_shutdown = shutdown_tx.subscribe();
             tokio::spawn(async move {
                 monitor.run(monitor_shutdown).await;
             });
-
-            // Spawn the auto-switch handler.
-            let switch_deps = AutoSwitchDeps {
-                power_rx: monitor_power_rx,
-                assignments_rx: assignments_rx.clone(),
-                power_mode_tx: power_mode_tx.clone(),
-                power_mode_rx: power_mode_rx.clone(),
-                slots: config.power_profiles.clone(),
-                store: profile_store.clone(),
-                applier: applier.clone(),
-                last_applied: initial_applied,
-            };
-            let switch_shutdown = shutdown_tx.subscribe();
-            tokio::spawn(async move {
-                auto_switch_loop(switch_deps, switch_shutdown).await;
-            });
             info!("power auto-switch enabled");
-
-            dbus_power_rx
+            (rx, None)
         }
         Err(e) => {
-            info!("power monitoring unavailable: {e}, auto-switch disabled");
-            let (_tx, rx) = watch::channel(PowerState::Ac);
-            rx
+            info!("power monitoring unavailable: {e}, using static AC state");
+            let (tx, rx) = watch::channel(PowerState::Ac);
+            (rx, Some(tx))
         }
     };
+
+    let initial_state = *monitor_power_rx.borrow();
+    let initial_profile_id = resolve_profile_id(
+        &assignments_rx,
+        &power_mode_rx,
+        &config.power_profiles,
+        initial_state,
+    );
+    let initial_applied = {
+        let store = profile_store.read().map_err(|e| {
+            anyhow::anyhow!("profile store lock poisoned during initial apply: {e}")
+        })?;
+        if let Some(profile) = store.get(&initial_profile_id) {
+            if let Err(e) = applier.apply_on(profile, initial_state) {
+                error!("failed to apply initial profile '{initial_profile_id}': {e}");
+                None
+            } else {
+                info!(
+                    "applied initial profile '{}' (power: {:?})",
+                    profile.name, initial_state
+                );
+                Some(AppliedProfile {
+                    profile: profile.clone(),
+                    power: initial_state,
+                })
+            }
+        } else {
+            tracing::warn!(
+                "initial profile '{initial_profile_id}' not found, using config defaults"
+            );
+            None
+        }
+    };
+
+    // Clone a receiver for D-Bus before moving into the auto-switch task.
+    let power_rx = monitor_power_rx.clone();
+
+    let switch_deps = AutoSwitchDeps {
+        power_rx: monitor_power_rx,
+        assignments_rx: assignments_rx.clone(),
+        power_mode_tx: power_mode_tx.clone(),
+        power_mode_rx: power_mode_rx.clone(),
+        slots: config.power_profiles.clone(),
+        store: profile_store.clone(),
+        applier: applier.clone(),
+        last_applied: initial_applied,
+    };
+    let switch_shutdown = shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        auto_switch_loop(switch_deps, switch_shutdown).await;
+    });
 
     // 7. Create client tracker for active/idle polling.
     let _client_tracker = Arc::new(ClientTracker::new(std::time::Duration::from_secs(
@@ -511,6 +509,9 @@ async fn main() -> anyhow::Result<()> {
         })
     };
 
+    let pp_assignments_rx = assignments_rx.clone();
+    let pp_power_rx = power_rx.clone();
+
     let _conn = dbus::serve_on_bus(dbus::DbusConfig {
         bus_type: dbus::BusType::System,
         device: &device,
@@ -534,6 +535,31 @@ async fn main() -> anyhow::Result<()> {
         gpu_telemetry: Some(Arc::new(gpu::GpuTelemetry::discover())),
     })
     .await?;
+
+    let power_profiles_handle = if config.power_profiles.enabled {
+        match dbus::power_profiles::serve_on_bus(dbus::power_profiles::PowerProfilesDeps {
+            bus_type: dbus::BusType::System,
+            power_mode_tx: power_mode_tx.clone(),
+            power_mode_rx: power_mode_rx.clone(),
+            assignments_rx: pp_assignments_rx,
+            power_rx: pp_power_rx,
+            slots: config.power_profiles.clone(),
+            store: profile_store.clone(),
+            drivers: dbus::power_profiles::PowerProfilesDrivers::detect(device.descriptor.platform),
+            shutdown_rx: shutdown_tx.subscribe(),
+        })
+        .await
+        {
+            Ok(handle) => handle,
+            Err(e) => {
+                warn!("failed to start power-profiles D-Bus service: {e}");
+                None
+            }
+        }
+    } else {
+        info!("power-profiles D-Bus integration disabled in config");
+        None
+    };
 
     // 10a. Spawn sleep monitor for suspend/resume handling.
     {
@@ -599,6 +625,10 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "systemd")]
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
     let _ = shutdown_tx.send(());
+
+    if let Some(pp) = power_profiles_handle {
+        pp.shutdown().await;
+    }
 
     // Wait for engine to finish (it restores auto mode itself).
     if let Some(handle) = engine_handle {
