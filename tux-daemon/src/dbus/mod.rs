@@ -28,6 +28,7 @@ mod device;
 mod fan;
 mod gpu_power;
 mod keyboard;
+pub mod power_profiles;
 mod profile;
 mod settings;
 mod system;
