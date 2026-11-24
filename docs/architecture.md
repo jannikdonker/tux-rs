@@ -100,21 +100,27 @@ Key sysfs paths used by the daemon:
 
 ## tux-daemon — D-Bus Service
 
-Root systemd service on the system bus (`com.tuxedocomputers.tccd`), with 10
-D-Bus interfaces:
+Root daemon on the system bus (`com.tuxedocomputers.tccd`), with 10 domain
+interfaces plus optional `org.freedesktop.UPower.PowerProfiles` /
+`net.hadess.PowerProfiles` compatibility:
 
 | Interface | Key Methods |
 |-----------|------------|
 | `Device` | `GetDevice()` — model info, capabilities |
 | `Fan` | `GetFanStatus()`, `SetFanMode()`, `WriteFanCurve()`, `GetFanSpeeds()` |
-| `Profile` | `GetProfiles()`, `SetProfile()`, `GetAssignments()`, `SetAssignments()` |
+| `Profile` | `ListProfiles()`, `SetActiveProfile()`, `GetProfileAssignments()`, `GetPowerModeState()`, `PowerModeChanged` signal |
 | `Keyboard` | `SetBrightness()`, `SetColor()`, `SetMode()` |
 | `Charging` | `GetThresholds()`, `SetThresholds()` |
 | `Cpu` | `GetGovernor()`, `SetGovernor()`, `GetCpuLoad()`, `GetPerCoreFrequencies()` |
 | `GpuPower` | NVIDIA cTGP/dynamic boost control |
 | `Settings` | Fn Lock, webcam, display settings |
-| `System` | `GetSystemInfo()` — CPU/RAM/uptime |
+| `System` | `GetSystemInfo()`, `GetActiveProfileName()` |
 | `TccCompat` | 58-method flat interface for backwards compatibility |
+| `UPower.PowerProfiles` / `net.hadess.PowerProfiles` | `HoldProfile()`, `ReleaseProfile()`, `ActiveProfile` / `Profiles` / `ActiveProfileHolds` properties |
+
+Desktop power modes layer cleanly over AC/battery auto-switching (`active hold >
+manual override > AC/battery assignment`, with manual overrides cleared on
+AC/battery transitions). See [power_profiles.md](power_profiles.md).
 
 ### Resource Efficiency
 
