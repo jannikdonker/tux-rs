@@ -32,17 +32,39 @@ pub fn render(frame: &mut Frame, area: Rect, state: &ProfilesState) {
 }
 
 fn render_list(frame: &mut Frame, area: Rect, state: &ProfilesState) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(0),    // Profile list
-            Constraint::Length(1), // Key hints
-            Constraint::Length(1), // Status message
-        ])
-        .split(area);
+    let show_power_mode = state.power_mode.is_some() && area.height >= 12;
+    let status_idx;
+    let hints_idx;
+    let chunks = if show_power_mode {
+        hints_idx = 2;
+        status_idx = 3;
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(0),    // Profile list
+                Constraint::Length(4), // Desktop power mode panel
+                Constraint::Length(1), // Key hints
+                Constraint::Length(1), // Status message
+            ])
+            .split(area)
+    } else {
+        hints_idx = 1;
+        status_idx = 2;
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(0),    // Profile list
+                Constraint::Length(1), // Key hints
+                Constraint::Length(1), // Status message
+            ])
+            .split(area)
+    };
 
     render_profile_list(frame, chunks[0], state);
-    render_key_hints(frame, chunks[1]);
+    if show_power_mode && let Some(pm) = &state.power_mode {
+        render_power_mode_panel(frame, chunks[1], state, pm);
+    }
+    render_key_hints(frame, chunks[hints_idx]);
 
     // Status message (if any).
     if let Some(msg) = &state.status_message {
@@ -50,8 +72,74 @@ fn render_list(frame: &mut Frame, area: Rect, state: &ProfilesState) {
             msg.as_str(),
             Style::default().fg(Color::Yellow),
         ));
-        frame.render_widget(paragraph, chunks[2]);
+        frame.render_widget(paragraph, chunks[status_idx]);
     }
+}
+
+fn profile_display_name<'a>(state: &'a ProfilesState, id: &'a str) -> &'a str {
+    state
+        .profiles
+        .iter()
+        .find(|p| p.id == id)
+        .map_or(id, |p| p.name.as_str())
+}
+
+fn render_power_mode_panel(
+    frame: &mut Frame,
+    area: Rect,
+    state: &ProfilesState,
+    pm: &tux_core::dbus_types::PowerModeStateResponse,
+) {
+    let effective_name = profile_display_name(state, &pm.effective_profile_id);
+    let status_line = if !pm.enabled {
+        Line::from(vec![Span::styled(
+            "Disabled",
+            Style::default().fg(Color::DarkGray),
+        )])
+    } else if !pm.holds.is_empty() {
+        let winning = pm
+            .holds
+            .iter()
+            .find(|h| h.slot == "power-saver")
+            .or_else(|| pm.holds.iter().find(|h| h.slot == "performance"))
+            .unwrap_or(&pm.holds[0]);
+        let extra = if pm.holds.len() > 1 {
+            format!(" (+{} more)", pm.holds.len() - 1)
+        } else {
+            String::new()
+        };
+        Line::from(vec![Span::styled(
+            format!(
+                "Hold: {} \u{2192} {} ({}: \"{}\"){}",
+                winning.slot, effective_name, winning.application_id, winning.reason, extra
+            ),
+            Style::default().fg(Color::Yellow),
+        )])
+    } else if let Some(slot) = &pm.manual_override {
+        Line::from(vec![Span::styled(
+            format!("Override: {slot} \u{2192} {effective_name} (until AC/battery switch)"),
+            Style::default().fg(Color::Cyan),
+        )])
+    } else {
+        Line::from(vec![Span::styled(
+            format!("Auto: {} \u{2192} {effective_name}", pm.active_slot),
+            Style::default().fg(Color::Green),
+        )])
+    };
+
+    let saver_name = profile_display_name(state, &pm.power_saver);
+    let balanced_name = profile_display_name(state, &pm.balanced);
+    let perf_name = profile_display_name(state, &pm.performance);
+    let mapping_line = Line::from(vec![Span::styled(
+        format!("Saver: {saver_name}  |  Balanced: {balanced_name}  |  Perf: {perf_name}"),
+        Style::default().fg(Color::DarkGray),
+    )]);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Desktop Power Mode ");
+    let paragraph = Paragraph::new(vec![status_line, mapping_line]).block(block);
+    frame.render_widget(paragraph, area);
 }
 
 fn render_profile_list(frame: &mut Frame, area: Rect, state: &ProfilesState) {
@@ -71,7 +159,7 @@ fn render_profile_list(frame: &mut Frame, area: Rect, state: &ProfilesState) {
         let ac_marker = if is_ac { "●" } else { "○" };
         let bat_marker = if is_bat { "●" } else { "○" };
 
-        let line = Line::from(vec![
+        let mut spans = vec![
             Span::styled(
                 pointer,
                 if is_selected {
@@ -116,8 +204,36 @@ fn render_profile_list(frame: &mut Frame, area: Rect, state: &ProfilesState) {
                     Color::DarkGray
                 }),
             ),
-        ]);
-        lines.push(line);
+        ];
+
+        if let Some(pm) = &state.power_mode
+            && pm.enabled
+        {
+            if pm.power_saver == profile.id {
+                spans.push(Span::styled(" [Saver]", Style::default().fg(Color::Green)));
+            }
+            if pm.balanced == profile.id {
+                spans.push(Span::styled(
+                    " [Balanced]",
+                    Style::default().fg(Color::Cyan),
+                ));
+            }
+            if pm.performance == profile.id {
+                spans.push(Span::styled(" [Perf]", Style::default().fg(Color::Magenta)));
+            }
+            if (pm.manual_override.is_some() || !pm.holds.is_empty())
+                && pm.effective_profile_id == profile.id
+            {
+                spans.push(Span::styled(
+                    " *",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
+
+        lines.push(Line::from(spans));
     }
 
     let block = Block::default().borders(Borders::ALL).title(" Profiles ");
@@ -178,5 +294,159 @@ mod tests {
         // Just verify we can construct the rendering without panic.
         assert_eq!(state.profiles.len(), 4);
         assert_eq!(state.selected_index.get(), 1);
+    }
+
+    fn buffer_text(backend: &ratatui::backend::TestBackend) -> String {
+        let buf = backend.buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn base_state_with_power_mode(
+        pm: tux_core::dbus_types::PowerModeStateResponse,
+    ) -> ProfilesState {
+        let mut state = ProfilesState::new();
+        state.profiles = tux_core::profile::builtin_profiles();
+        state.assignments = ProfileAssignments {
+            ac_profile: "__office__".to_string(),
+            battery_profile: "__max_energy_save__".to_string(),
+        };
+        state.power_mode = Some(pm);
+        state
+    }
+
+    #[test]
+    fn render_with_power_mode_auto_and_badges() {
+        let pm = tux_core::dbus_types::PowerModeStateResponse {
+            enabled: true,
+            active_slot: "balanced".into(),
+            effective_profile_id: "__office__".into(),
+            manual_override: None,
+            power_saver: "__max_energy_save__".into(),
+            balanced: "__office__".into(),
+            performance: "__high_performance__".into(),
+            holds: vec![],
+        };
+        let state = base_state_with_power_mode(pm);
+        let backend = ratatui::backend::TestBackend::new(120, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| super::render(f, f.area(), &state))
+            .unwrap();
+        let text = buffer_text(terminal.backend());
+        assert!(text.contains("[Saver]"), "{text}");
+        assert!(text.contains("[Balanced]"), "{text}");
+        assert!(text.contains("[Perf]"), "{text}");
+        assert!(text.contains("Desktop Power Mode"), "{text}");
+        assert!(text.contains("Auto: balanced → Office"), "{text}");
+    }
+
+    #[test]
+    fn render_with_power_mode_override() {
+        let pm = tux_core::dbus_types::PowerModeStateResponse {
+            enabled: true,
+            active_slot: "performance".into(),
+            effective_profile_id: "__high_performance__".into(),
+            manual_override: Some("performance".into()),
+            power_saver: "__max_energy_save__".into(),
+            balanced: "__office__".into(),
+            performance: "__high_performance__".into(),
+            holds: vec![],
+        };
+        let state = base_state_with_power_mode(pm);
+        let backend = ratatui::backend::TestBackend::new(120, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| super::render(f, f.area(), &state))
+            .unwrap();
+        let text = buffer_text(terminal.backend());
+        assert!(
+            text.contains("Override: performance → High Performance (until AC/battery switch)"),
+            "{text}"
+        );
+        assert!(text.contains("[Perf] *"), "{text}");
+    }
+
+    #[test]
+    fn render_with_power_mode_hold() {
+        let pm = tux_core::dbus_types::PowerModeStateResponse {
+            enabled: true,
+            active_slot: "power-saver".into(),
+            effective_profile_id: "__max_energy_save__".into(),
+            manual_override: None,
+            power_saver: "__max_energy_save__".into(),
+            balanced: "__office__".into(),
+            performance: "__high_performance__".into(),
+            holds: vec![
+                tux_core::dbus_types::PowerModeHoldInfo {
+                    slot: "performance".into(),
+                    reason: "Compiling".into(),
+                    application_id: "org.example.Build".into(),
+                },
+                tux_core::dbus_types::PowerModeHoldInfo {
+                    slot: "power-saver".into(),
+                    reason: "Low battery".into(),
+                    application_id: "org.gnome.SettingsDaemon.Power".into(),
+                },
+            ],
+        };
+        let state = base_state_with_power_mode(pm);
+        let backend = ratatui::backend::TestBackend::new(120, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| super::render(f, f.area(), &state))
+            .unwrap();
+        let text = buffer_text(terminal.backend());
+        assert!(text.contains("Hold: power-saver"), "{text}");
+        assert!(text.contains("org.gnome.SettingsDaemon.Power"), "{text}");
+        assert!(text.contains("Low battery"), "{text}");
+        assert!(text.contains("(+1 more)"), "{text}");
+    }
+
+    #[test]
+    fn render_with_power_mode_disabled() {
+        let pm = tux_core::dbus_types::PowerModeStateResponse {
+            enabled: false,
+            active_slot: "balanced".into(),
+            effective_profile_id: "__office__".into(),
+            manual_override: None,
+            power_saver: "__max_energy_save__".into(),
+            balanced: "__office__".into(),
+            performance: "__high_performance__".into(),
+            holds: vec![],
+        };
+        let state = base_state_with_power_mode(pm);
+        let backend = ratatui::backend::TestBackend::new(120, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| super::render(f, f.area(), &state))
+            .unwrap();
+        let text = buffer_text(terminal.backend());
+        assert!(text.contains("Disabled"), "{text}");
+        assert!(!text.contains("[Balanced]"), "{text}");
+    }
+
+    #[test]
+    fn render_minimum_size_with_power_mode() {
+        let pm = tux_core::dbus_types::PowerModeStateResponse {
+            enabled: true,
+            active_slot: "balanced".into(),
+            effective_profile_id: "__office__".into(),
+            ..Default::default()
+        };
+        let state = base_state_with_power_mode(pm);
+        let backend = ratatui::backend::TestBackend::new(40, 10);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| super::render(f, f.area(), &state))
+            .unwrap();
+        let text = buffer_text(terminal.backend());
+        assert!(!text.contains("Desktop Power Mode"), "{text}");
     }
 }

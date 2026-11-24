@@ -190,6 +190,12 @@ impl DaemonClient {
             .await
     }
 
+    /// Get desktop power mode state (slots, override, holds) as TOML string.
+    pub async fn get_power_mode_state(&self) -> Result<String, zbus::Error> {
+        self.call_method(PROFILE_IFACE, "GetPowerModeState", &())
+            .await
+    }
+
     /// List all profiles as TOML string.
     pub async fn list_profiles(&self) -> Result<String, zbus::Error> {
         self.call_method(PROFILE_IFACE, "ListProfiles", &()).await

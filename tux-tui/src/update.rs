@@ -1040,6 +1040,9 @@ pub fn handle_data(model: &mut Model, update: DbusUpdate) {
             model.profiles.assignments.ac_profile = ac_profile;
             model.profiles.assignments.battery_profile = battery_profile;
         }
+        DbusUpdate::PowerModeState(pm) => {
+            model.profiles.power_mode = Some(pm);
+        }
         DbusUpdate::ProfileOperationDone(msg) => {
             model.profiles.status_message = Some(msg);
             model.log_event(
@@ -2930,5 +2933,24 @@ end_threshold = 80"#;
                 .iter()
                 .any(|e| e.summary == "update skipped" && e.debug)
         );
+    }
+
+    #[test]
+    fn power_mode_state_updates_profiles_state() {
+        let mut model = Model::new();
+        assert!(model.profiles.power_mode.is_none());
+
+        let pm = tux_core::dbus_types::PowerModeStateResponse {
+            enabled: true,
+            active_slot: "balanced".into(),
+            effective_profile_id: "custom_balanced".into(),
+            manual_override: Some("balanced".into()),
+            power_saver: "__max_energy_save__".into(),
+            balanced: "custom_balanced".into(),
+            performance: "__office__".into(),
+            holds: vec![],
+        };
+        handle_data(&mut model, DbusUpdate::PowerModeState(pm.clone()));
+        assert_eq!(model.profiles.power_mode.as_ref(), Some(&pm));
     }
 }

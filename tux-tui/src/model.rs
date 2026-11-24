@@ -258,6 +258,8 @@ pub struct ProfilesState {
     pub cpu_hw_limits: Option<tux_core::dbus_types::CpuHwLimits>,
     /// TDP bounds fetched from daemon at startup (if available).
     pub tdp_bounds: Option<tux_core::device::TdpBounds>,
+    /// Desktop power mode state (GNOME / KDE `PowerProfiles` integration).
+    pub power_mode: Option<tux_core::dbus_types::PowerModeStateResponse>,
 }
 
 /// Whether we're in list view or editing a profile.
@@ -276,6 +278,7 @@ impl ProfilesState {
             status_message: None,
             cpu_hw_limits: None,
             tdp_bounds: None,
+            power_mode: None,
         }
     }
 

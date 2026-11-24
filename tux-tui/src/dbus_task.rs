@@ -214,6 +214,9 @@ async fn poll_dashboard_checked(
             .await;
     }
 
+    // Keep desktop power mode slots/override/holds synced with GNOME / powerprofilesctl.
+    fetch_power_mode_state(client, tx).await;
+
     any_ok
 }
 
@@ -334,6 +337,7 @@ async fn handle_command(
                         )))
                         .await;
                     fetch_profile_assignments(client, tx).await;
+                    fetch_power_mode_state(client, tx).await;
                     // Re-fetch the active fan curve so the editor reflects the new profile.
                     if let Ok(toml_str) = client.get_active_fan_curve().await
                         && let Ok(config) =
@@ -556,6 +560,19 @@ async fn fetch_profiles(client: &DaemonClient, tx: &mpsc::Sender<AppEvent>) {
 
     // Assignments.
     fetch_profile_assignments(client, tx).await;
+    // Desktop power mode state.
+    fetch_power_mode_state(client, tx).await;
+}
+
+/// Fetch desktop power mode state from daemon (non-fatal if unsupported).
+async fn fetch_power_mode_state(client: &DaemonClient, tx: &mpsc::Sender<AppEvent>) {
+    if let Ok(toml_str) = client.get_power_mode_state().await
+        && let Ok(state) = toml::from_str::<tux_core::dbus_types::PowerModeStateResponse>(&toml_str)
+    {
+        let _ = tx
+            .send(AppEvent::DbusData(DbusUpdate::PowerModeState(state)))
+            .await;
+    }
 }
 
 /// Fetch profile assignments from daemon.

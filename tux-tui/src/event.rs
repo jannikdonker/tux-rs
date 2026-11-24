@@ -69,6 +69,8 @@ pub enum DbusUpdate {
         ac_profile: String,
         battery_profile: String,
     },
+    /// Desktop power mode state loaded from daemon.
+    PowerModeState(tux_core::dbus_types::PowerModeStateResponse),
     /// A profile operation completed successfully (copy, delete, save, set-active).
     ProfileOperationDone(String),
     /// A profile operation failed.
