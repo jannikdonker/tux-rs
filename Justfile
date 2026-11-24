@@ -132,6 +132,7 @@ _install-systemd-unit:
     sudo install -Dm644 dist/tux-daemon.service /etc/systemd/system/tux-daemon.service
     sudo install -Dm644 dist/com.tuxedocomputers.tccd.conf /etc/dbus-1/system.d/com.tuxedocomputers.tccd.conf
     sudo install -Dm644 dist/tux-daemon-power-profiles.conf /etc/dbus-1/system.d/tux-daemon-power-profiles.conf
+    sudo systemctl reload dbus 2>/dev/null || true
     sudo systemctl daemon-reload
 
 # tccd and tux-daemon both claim com.tuxedocomputers.tccd and drive the same hardware
@@ -148,7 +149,7 @@ _warn-if-ppd-unmasked:
         state=$(systemctl is-enabled power-profiles-daemon.service 2>/dev/null || true); \
         if [ "$state" != "masked" ] && [ "$state" != "masked-runtime" ]; then \
             echo "WARNING: power-profiles-daemon is installed (state=$state) and D-Bus activation can override tux-daemon."; \
-            echo "         Run 'just ppd-mask' (or set [power_profiles] enabled = false in /etc/tux-daemon/config.toml)."; \
+            echo "         Run 'just ppd-mask' (or set [power_profiles] enabled = false and override Conflicts= in a systemd drop-in)."; \
         fi; \
     fi
 

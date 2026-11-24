@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 use zbus::connection::Builder;
-use zbus::fdo::{DBusProxy, RequestNameFlags, RequestNameReply};
+use zbus::fdo::{DBusProxy, NameOwnerChangedStream, RequestNameFlags, RequestNameReply};
 use zbus::names::BusName;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedValue, Str};
@@ -110,8 +110,12 @@ impl PowerProfilesHandle {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(task) = self.task.take() {
-            let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), task).await;
+        if let Some(mut task) = self.task.take()
+            && tokio::time::timeout(tokio::time::Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
         }
         if self.claimed_upower {
             let _ = self.connection.release_name(UPOWER_BUS_NAME).await;
@@ -133,6 +137,12 @@ impl Drop for PowerProfilesHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterfaceOrigin {
+    UPower,
+    Legacy,
+}
+
 #[derive(Clone)]
 struct PowerProfilesCore {
     power_mode_tx: Arc<watch::Sender<PowerModeState>>,
@@ -143,13 +153,14 @@ struct PowerProfilesCore {
     store: Arc<RwLock<ProfileStore>>,
     drivers: PowerProfilesDrivers,
     released_tx: mpsc::UnboundedSender<u32>,
+    set_origin_tx: mpsc::UnboundedSender<(InterfaceOrigin, String)>,
 }
 
 impl PowerProfilesCore {
     fn active_slot(&self) -> String {
-        let mode = self.power_mode_rx.borrow();
-        let assignments = self.assignments_rx.borrow();
+        let assignments = self.assignments_rx.borrow().clone();
         let power = *self.power_rx.borrow();
+        let mode = self.power_mode_rx.borrow();
         mode.active_slot(&assignments, power, &self.slots)
             .to_string()
     }
@@ -235,10 +246,15 @@ impl PowerProfilesCore {
         })
     }
 
-    fn set_active_profile(&self, value: &str) -> zbus::fdo::Result<()> {
+    fn set_active_profile(&self, value: &str, origin: InterfaceOrigin) -> zbus::fdo::Result<()> {
         let slot = Self::parse_slot(value)?;
         self.verify_slot_profile_exists(slot)?;
 
+        // Record origin BEFORE send_modify so run_signal_watcher always observes it
+        // via try_recv() when power_mode_rx.changed() wakes. zbus auto-emits
+        // PropertiesChanged on the interface receiving `Set`, so the watcher only
+        // forwards the change to the sibling interface.
+        let _ = self.set_origin_tx.send((origin, slot.as_str().to_string()));
         let mut released = Vec::new();
         self.power_mode_tx.send_modify(|m| {
             released = m.set_override(slot);
@@ -299,7 +315,7 @@ impl PowerProfilesCore {
 }
 
 macro_rules! impl_power_profiles_interface {
-    ($ty:ident, $iface_name:literal) => {
+    ($ty:ident, $iface_name:literal, $origin:expr) => {
         struct $ty {
             core: PowerProfilesCore,
         }
@@ -314,7 +330,7 @@ macro_rules! impl_power_profiles_interface {
             #[zbus(property)]
             fn set_active_profile(&self, value: String) -> zbus::Result<()> {
                 self.core
-                    .set_active_profile(&value)
+                    .set_active_profile(&value, $origin)
                     .map_err(zbus::Error::from)
             }
 
@@ -394,8 +410,16 @@ macro_rules! impl_power_profiles_interface {
     };
 }
 
-impl_power_profiles_interface!(UPowerPowerProfiles, "org.freedesktop.UPower.PowerProfiles");
-impl_power_profiles_interface!(LegacyPowerProfiles, "net.hadess.PowerProfiles");
+impl_power_profiles_interface!(
+    UPowerPowerProfiles,
+    "org.freedesktop.UPower.PowerProfiles",
+    InterfaceOrigin::UPower
+);
+impl_power_profiles_interface!(
+    LegacyPowerProfiles,
+    "net.hadess.PowerProfiles",
+    InterfaceOrigin::Legacy
+);
 
 async fn try_claim_name(conn: &Connection, name: &str) -> bool {
     match conn
@@ -429,6 +453,7 @@ async fn try_claim_name(conn: &Connection, name: &str) -> bool {
 /// is already running).
 pub async fn serve_on_bus(deps: PowerProfilesDeps) -> zbus::Result<Option<PowerProfilesHandle>> {
     let (released_tx, released_rx) = mpsc::unbounded_channel();
+    let (set_origin_tx, set_origin_rx) = mpsc::unbounded_channel();
     let core = PowerProfilesCore {
         power_mode_tx: deps.power_mode_tx,
         power_mode_rx: deps.power_mode_rx,
@@ -438,7 +463,11 @@ pub async fn serve_on_bus(deps: PowerProfilesDeps) -> zbus::Result<Option<PowerP
         store: deps.store,
         drivers: deps.drivers,
         released_tx,
+        set_origin_tx,
     };
+
+    let initial_slot = core.active_slot();
+    let initial_holds = core.holds_snapshot();
 
     let upower_iface = UPowerPowerProfiles { core: core.clone() };
     let legacy_iface = LegacyPowerProfiles { core: core.clone() };
@@ -453,6 +482,22 @@ pub async fn serve_on_bus(deps: PowerProfilesDeps) -> zbus::Result<Option<PowerP
         .build()
         .await?;
 
+    // Subscribe to NameOwnerChanged BEFORE claiming bus names so no client can
+    // acquire a hold and disconnect before our match rule is installed.
+    let name_owner_stream = match DBusProxy::new(&conn).await {
+        Ok(proxy) => match proxy.receive_name_owner_changed().await {
+            Ok(stream) => Some(stream),
+            Err(e) => {
+                warn!("failed to subscribe to NameOwnerChanged: {e}");
+                None
+            }
+        },
+        Err(e) => {
+            warn!("failed to create DBusProxy for NameOwnerChanged: {e}");
+            None
+        }
+    };
+
     let claimed_upower = try_claim_name(&conn, UPOWER_BUS_NAME).await;
     let claimed_legacy = try_claim_name(&conn, LEGACY_BUS_NAME).await;
 
@@ -462,15 +507,19 @@ pub async fn serve_on_bus(deps: PowerProfilesDeps) -> zbus::Result<Option<PowerP
     }
 
     let (stop_tx, stop_rx) = oneshot::channel();
-    let task = tokio::spawn(run_signal_watcher(
-        conn.clone(),
+    let task = tokio::spawn(run_signal_watcher(WatcherArgs {
+        conn: conn.clone(),
         core,
         claimed_upower,
         claimed_legacy,
+        initial_slot,
+        initial_holds,
+        name_owner_stream,
         released_rx,
-        deps.shutdown_rx,
+        set_origin_rx,
+        shutdown_rx: deps.shutdown_rx,
         stop_rx,
-    ));
+    }));
 
     Ok(Some(PowerProfilesHandle {
         connection: conn,
@@ -481,12 +530,26 @@ pub async fn serve_on_bus(deps: PowerProfilesDeps) -> zbus::Result<Option<PowerP
     }))
 }
 
-async fn emit_slot_changed(
-    conn: &Connection,
+struct WatcherArgs {
+    conn: Connection,
+    core: PowerProfilesCore,
     claimed_upower: bool,
     claimed_legacy: bool,
+    initial_slot: String,
+    initial_holds: Vec<ProfileHold>,
+    name_owner_stream: Option<NameOwnerChangedStream>,
+    released_rx: mpsc::UnboundedReceiver<u32>,
+    set_origin_rx: mpsc::UnboundedReceiver<(InterfaceOrigin, String)>,
+    shutdown_rx: broadcast::Receiver<()>,
+    stop_rx: oneshot::Receiver<()>,
+}
+
+async fn emit_slot_changed(
+    conn: &Connection,
+    emit_upower: bool,
+    emit_legacy: bool,
 ) -> zbus::Result<()> {
-    if claimed_upower
+    if emit_upower
         && let Ok(iface_ref) = conn
             .object_server()
             .interface::<_, UPowerPowerProfiles>(UPOWER_OBJECT_PATH)
@@ -497,7 +560,7 @@ async fn emit_slot_changed(
             .active_profile_changed(iface_ref.signal_emitter())
             .await?;
     }
-    if claimed_legacy
+    if emit_legacy
         && let Ok(iface_ref) = conn
             .object_server()
             .interface::<_, LegacyPowerProfiles>(LEGACY_OBJECT_PATH)
@@ -566,31 +629,20 @@ async fn emit_profile_released(
     Ok(())
 }
 
-async fn run_signal_watcher(
-    conn: Connection,
-    mut core: PowerProfilesCore,
-    claimed_upower: bool,
-    claimed_legacy: bool,
-    mut released_rx: mpsc::UnboundedReceiver<u32>,
-    mut shutdown_rx: broadcast::Receiver<()>,
-    mut stop_rx: oneshot::Receiver<()>,
-) {
-    let mut name_owner_stream = match DBusProxy::new(&conn).await {
-        Ok(proxy) => match proxy.receive_name_owner_changed().await {
-            Ok(stream) => Some(stream),
-            Err(e) => {
-                warn!("failed to subscribe to NameOwnerChanged: {e}");
-                None
-            }
-        },
-        Err(e) => {
-            warn!("failed to create DBusProxy for NameOwnerChanged: {e}");
-            None
-        }
-    };
-
-    let mut last_slot = core.active_slot();
-    let mut last_holds = core.holds_snapshot();
+async fn run_signal_watcher(args: WatcherArgs) {
+    let WatcherArgs {
+        conn,
+        mut core,
+        claimed_upower,
+        claimed_legacy,
+        initial_slot: mut last_slot,
+        initial_holds: mut last_holds,
+        mut name_owner_stream,
+        mut released_rx,
+        mut set_origin_rx,
+        mut shutdown_rx,
+        mut stop_rx,
+    } = args;
 
     loop {
         tokio::select! {
@@ -653,9 +705,17 @@ async fn run_signal_watcher(
         }
 
         let current_slot = core.active_slot();
+        let mut set_origin = None;
+        while let Ok((origin, slot)) = set_origin_rx.try_recv() {
+            if slot == current_slot {
+                set_origin = Some(origin);
+            }
+        }
         if current_slot != last_slot {
             last_slot = current_slot;
-            if let Err(e) = emit_slot_changed(&conn, claimed_upower, claimed_legacy).await {
+            let emit_upower = claimed_upower && set_origin != Some(InterfaceOrigin::UPower);
+            let emit_legacy = claimed_legacy && set_origin != Some(InterfaceOrigin::Legacy);
+            if let Err(e) = emit_slot_changed(&conn, emit_upower, emit_legacy).await {
                 debug!("failed to emit ActiveProfile PropertiesChanged: {e}");
             }
         }
@@ -680,6 +740,7 @@ mod tests {
         let (_assignments_tx, assignments_rx) = watch::channel(ProfileAssignments::default());
         let (_power_tx, power_rx) = watch::channel(PowerState::Ac);
         let (released_tx, released_rx) = mpsc::unbounded_channel();
+        let (set_origin_tx, _set_origin_rx) = mpsc::unbounded_channel();
 
         let core = PowerProfilesCore {
             power_mode_tx: Arc::new(power_mode_tx),
@@ -693,6 +754,7 @@ mod tests {
                 platform_driver: Some("tux-daemon (uniwill)".to_string()),
             },
             released_tx,
+            set_origin_tx,
         };
         (core, released_rx)
     }
@@ -780,14 +842,21 @@ mod tests {
         let c2 = core
             .hold_profile("power-saver", "low bat", "gsd", ":1.99")
             .unwrap();
-        core.set_active_profile("performance").unwrap();
+        core.set_active_profile("performance", InterfaceOrigin::UPower)
+            .unwrap();
         assert_eq!(core.active_slot(), "performance");
         assert!(core.active_profile_holds().is_empty());
         assert_eq!(released_rx.try_recv().unwrap(), c2);
 
         // Reject unknown / custom / missing profile targets.
-        assert!(core.set_active_profile("custom").is_err());
-        assert!(core.set_active_profile("turbo").is_err());
+        assert!(
+            core.set_active_profile("custom", InterfaceOrigin::UPower)
+                .is_err()
+        );
+        assert!(
+            core.set_active_profile("turbo", InterfaceOrigin::UPower)
+                .is_err()
+        );
         assert!(core.set_action_enabled("trickle_charge", true).is_err());
         assert!(core.version().starts_with("tux-daemon "));
     }
@@ -798,7 +867,9 @@ mod tests {
         let (mut core, _rx) = make_test_core(dir.path());
         core.slots.performance = "does-not-exist".to_string();
 
-        let err = core.set_active_profile("performance").unwrap_err();
+        let err = core
+            .set_active_profile("performance", InterfaceOrigin::UPower)
+            .unwrap_err();
         assert!(err.to_string().contains("ProfileNotFound"));
         let err = core
             .hold_profile("performance", "game", "steam", ":1.5")

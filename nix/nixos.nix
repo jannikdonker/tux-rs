@@ -80,7 +80,7 @@ in
 
       serviceConfig = {
         Type = "simple";
-        ExecStart = "${cfg.package}/bin/tux-daemon";
+        ExecStart = "${cfg.package}/bin/tux-daemon" + lib.optionalString (!cfg.powerProfiles.enable) " --no-power-profiles";
         Restart = "on-failure";
         RestartSec = "2s";
       };

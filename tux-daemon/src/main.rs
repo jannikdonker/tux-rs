@@ -88,6 +88,7 @@ async fn main() -> anyhow::Result<()> {
 
     let debug_mode = std::env::args().any(|a| a == "--debug" || a == "-d");
     let mock_mode = std::env::args().any(|a| a == "--mock");
+    let no_power_profiles = std::env::args().any(|a| a == "--no-power-profiles");
 
     // 1. Load config (before tracing, so we can set the log level).
     let config = if mock_mode {
@@ -95,6 +96,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         DaemonConfig::load(Path::new(config::DEFAULT_CONFIG_PATH))
     };
+    let power_profiles_enabled = config.power_profiles.enabled && !no_power_profiles;
     let daemon_config_arc = Arc::new(RwLock::new(config.clone()));
 
     // 2. Initialize tracing.
@@ -224,7 +226,7 @@ async fn main() -> anyhow::Result<()> {
                 config.profiles.battery_profile
             );
         }
-        if config.power_profiles.enabled {
+        if power_profiles_enabled {
             for slot in PowerProfileSlot::ALL {
                 let id = slot.profile_id(&config.power_profiles);
                 if store.get(id).is_none() {
@@ -536,7 +538,7 @@ async fn main() -> anyhow::Result<()> {
     })
     .await?;
 
-    let power_profiles_handle = if config.power_profiles.enabled {
+    let power_profiles_handle = if power_profiles_enabled {
         match dbus::power_profiles::serve_on_bus(dbus::power_profiles::PowerProfilesDeps {
             bus_type: dbus::BusType::System,
             power_mode_tx: power_mode_tx.clone(),

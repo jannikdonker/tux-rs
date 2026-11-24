@@ -274,10 +274,22 @@ async fn active_profile_write_and_properties_changed() {
     wait_for_slot_signal(&mut upower_stream, "custom").await;
     wait_for_slot_signal(&mut legacy_stream, "custom").await;
 
-    // Setting via UPower updates both interfaces and emits PropertiesChanged.
+    // Setting via UPower updates both interfaces and emits PropertiesChanged once per interface.
     upower.set_active_profile("performance").await.unwrap();
     wait_for_slot_signal(&mut upower_stream, "performance").await;
     wait_for_slot_signal(&mut legacy_stream, "performance").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), upower_stream.next())
+            .await
+            .is_err(),
+        "Set(ActiveProfile) must not emit duplicate PropertiesChanged on target interface"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), legacy_stream.next())
+            .await
+            .is_err(),
+        "Set(ActiveProfile) must not emit duplicate PropertiesChanged on sibling interface"
+    );
     assert_eq!(
         legacy
             .inner()
@@ -286,6 +298,10 @@ async fn active_profile_write_and_properties_changed() {
             .unwrap(),
         "performance"
     );
+
+    // Invalid slot writes return errors.
+    assert!(upower.set_active_profile("unknown").await.is_err());
+    assert!(upower.set_active_profile("custom").await.is_err());
 
     h.shutdown().await;
 }
@@ -299,7 +315,12 @@ async fn hold_release_precedence_and_manual_override_emits_profile_released() {
         .build()
         .await
         .unwrap();
+    let cached_upower = UPowerPowerProfilesProxy::new(&h.client_conn).await.unwrap();
+    let legacy = LegacyPowerProfilesProxy::new(&h.client_conn).await.unwrap();
     let mut released_stream = upower.receive_profile_released().await.unwrap();
+    let mut legacy_released_stream = legacy.receive_profile_released().await.unwrap();
+    let mut holds_stream = cached_upower.receive_active_profile_holds_changed().await;
+    let _ = tokio::time::timeout(Duration::from_millis(50), holds_stream.next()).await;
 
     assert!(
         upower
@@ -307,12 +328,21 @@ async fn hold_release_precedence_and_manual_override_emits_profile_released() {
             .await
             .is_err()
     );
+    assert!(upower.release_profile(9999).await.is_err());
 
     let perf_cookie = upower
         .hold_profile("performance", "building", "cargo")
         .await
         .unwrap();
     assert_eq!(upower.active_profile().await.unwrap(), "performance");
+    let changed_holds = tokio::time::timeout(Duration::from_secs(2), holds_stream.next())
+        .await
+        .expect("timed out waiting for ActiveProfileHolds PropertiesChanged")
+        .expect("holds stream ended")
+        .get()
+        .await
+        .unwrap();
+    assert_eq!(changed_holds.len(), 1);
 
     let saver_cookie = upower
         .hold_profile("power-saver", "low battery", "gsd-power")
@@ -335,16 +365,36 @@ async fn hold_release_precedence_and_manual_override_emits_profile_released() {
         "building"
     );
 
+    // Explicit ReleaseProfile must NOT emit ProfileReleased, and updates ActiveProfileHolds.
     upower.release_profile(saver_cookie).await.unwrap();
     assert_eq!(upower.active_profile().await.unwrap(), "performance");
+    let changed_holds = tokio::time::timeout(Duration::from_secs(2), holds_stream.next())
+        .await
+        .expect("timed out waiting for ActiveProfileHolds PropertiesChanged on release")
+        .expect("holds stream ended")
+        .get()
+        .await
+        .unwrap();
+    assert_eq!(changed_holds.len(), 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), released_stream.next())
+            .await
+            .is_err(),
+        "explicit ReleaseProfile must not emit ProfileReleased"
+    );
 
-    // Manual override drops remaining hold and emits ProfileReleased(perf_cookie).
+    // Manual override drops remaining hold and emits ProfileReleased(perf_cookie) on both interfaces.
     upower.set_active_profile("balanced").await.unwrap();
     let sig = tokio::time::timeout(Duration::from_secs(2), released_stream.next())
         .await
         .expect("timed out waiting for ProfileReleased signal")
         .expect("ProfileReleased stream ended");
     assert_eq!(sig.args().unwrap().cookie, perf_cookie);
+    let legacy_sig = tokio::time::timeout(Duration::from_secs(2), legacy_released_stream.next())
+        .await
+        .expect("timed out waiting for legacy ProfileReleased signal")
+        .expect("legacy ProfileReleased stream ended");
+    assert_eq!(legacy_sig.args().unwrap().cookie, perf_cookie);
     assert!(upower.active_profile_holds().await.unwrap().is_empty());
     assert_eq!(upower.active_profile().await.unwrap(), "balanced");
 
@@ -373,6 +423,19 @@ async fn hold_auto_releases_when_holder_disconnects() {
         .await
         .unwrap();
     wait_for_slot_signal(&mut active_stream, "performance").await;
+    assert_eq!(live_observer.active_profile_holds().await.unwrap().len(), 1);
+
+    // Claiming and releasing an unrelated well-known name must NOT drop the hold
+    // while the unique connection stays open.
+    holder_conn
+        .request_name("com.tuxedocomputers.tccd.TestTempHold")
+        .await
+        .unwrap();
+    holder_conn
+        .release_name("com.tuxedocomputers.tccd.TestTempHold")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(live_observer.active_profile_holds().await.unwrap().len(), 1);
 
     // Closing the holder's connection must drop its hold and emit ProfileReleased(cookie).
@@ -439,6 +502,44 @@ async fn backs_off_gracefully_when_bus_names_already_owned() {
     assert!(h.handle.claimed_upower());
     assert!(h.handle.claimed_legacy());
     h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn claims_remaining_name_when_only_legacy_is_taken() {
+    let blocker = Builder::session().unwrap().build().await.unwrap();
+    blocker
+        .request_name_with_flags(LEGACY_BUS_NAME, RequestNameFlags::DoNotQueue.into())
+        .await
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(RwLock::new(ProfileStore::new(dir.path()).unwrap()));
+    let (power_mode_tx, power_mode_rx) = watch::channel(PowerModeState::default());
+    let (_assignments_tx, assignments_rx) = watch::channel(ProfileAssignments::default());
+    let (_power_tx, power_rx) = watch::channel(PowerState::Ac);
+    let (_shutdown_tx, shutdown_rx) = broadcast::channel::<()>(1);
+
+    let handle = power_profiles::serve_on_bus(PowerProfilesDeps {
+        bus_type: BusType::Session,
+        power_mode_tx: Arc::new(power_mode_tx),
+        power_mode_rx,
+        assignments_rx,
+        power_rx,
+        slots: PowerProfilesConfig::default(),
+        store,
+        drivers: PowerProfilesDrivers::detect(Platform::Uniwill),
+        shutdown_rx,
+    })
+    .await
+    .expect("serve_on_bus must succeed for partial claim")
+    .expect("expected UPower name to be claimed");
+
+    assert!(handle.claimed_upower());
+    assert!(!handle.claimed_legacy());
+
+    handle.shutdown().await;
+    blocker.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -541,6 +642,25 @@ async fn busctl_user_smoke_test() {
         .trim()
         .parse()
         .expect("cookie should be u32");
+
+    let out = tokio::process::Command::new("busctl")
+        .args([
+            "--user",
+            "get-property",
+            UPOWER_BUS_NAME,
+            UPOWER_OBJECT_PATH,
+            UPOWER_BUS_NAME,
+            "ActiveProfileHolds",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "aa{sv} 0",
+        "short-lived busctl hold should be released immediately after process exit"
+    );
 
     // Hold from our persistent test connection so we can verify `busctl` get-property and ReleaseProfile.
     let upower = UPowerPowerProfilesProxy::new(&h.client_conn).await.unwrap();

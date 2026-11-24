@@ -406,4 +406,8 @@ fn nix_packaging_installs_policy_and_asserts_against_ppd() {
         nixos.contains("power-profiles-daemon.service"),
         "nix/nixos.nix should configure systemd conflict/ordering with power-profiles-daemon.service"
     );
+    assert!(
+        nixos.contains("--no-power-profiles"),
+        "nix/nixos.nix should pass --no-power-profiles when powerProfiles.enable = false"
+    );
 }
