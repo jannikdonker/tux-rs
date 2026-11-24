@@ -24,6 +24,7 @@ pub struct ProfileInterface {
     applier: Arc<ProfileApplier>,
     power_rx: watch::Receiver<crate::power_monitor::PowerState>,
     daemon_config: Arc<std::sync::RwLock<crate::config::DaemonConfig>>,
+    power_mode_tx: Arc<watch::Sender<PowerModeState>>,
     power_mode_rx: watch::Receiver<PowerModeState>,
     slots: PowerProfilesConfig,
     power_profiles_enabled: bool,
@@ -38,7 +39,7 @@ impl ProfileInterface {
         power_rx: watch::Receiver<crate::power_monitor::PowerState>,
         daemon_config: Arc<std::sync::RwLock<crate::config::DaemonConfig>>,
     ) -> Self {
-        let (_, power_mode_rx) = watch::channel(PowerModeState::new());
+        let (power_mode_tx, power_mode_rx) = watch::channel(PowerModeState::new());
         Self {
             store,
             assignments_tx,
@@ -46,6 +47,7 @@ impl ProfileInterface {
             applier,
             power_rx,
             daemon_config,
+            power_mode_tx: Arc::new(power_mode_tx),
             power_mode_rx,
             slots: PowerProfilesConfig::default(),
             power_profiles_enabled: false,
@@ -55,11 +57,12 @@ impl ProfileInterface {
     /// Attach the desktop power-mode watch channel, slot mapping, and active flag.
     pub fn with_power_mode(
         mut self,
-        power_mode_rx: watch::Receiver<PowerModeState>,
+        power_mode_tx: Arc<watch::Sender<PowerModeState>>,
         slots: PowerProfilesConfig,
         enabled: bool,
     ) -> Self {
-        self.power_mode_rx = power_mode_rx;
+        self.power_mode_rx = power_mode_tx.subscribe();
+        self.power_mode_tx = power_mode_tx;
         self.slots = slots;
         self.power_profiles_enabled = enabled;
         self
@@ -90,10 +93,11 @@ impl ProfileInterface {
             .read()
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
 
-        // Validate the profile exists.
+        // Validate the profile exists, then drop the store lock before mutating channels.
         if store.get(id).is_none() {
             return Err(zbus::fdo::Error::Failed(format!("ProfileNotFound: '{id}'")));
         }
+        drop(store);
 
         // Update assignments — the auto_switch_loop watcher will detect
         // this change and apply the profile.  We do NOT apply directly here
@@ -111,6 +115,19 @@ impl ProfileInterface {
                     .send_modify(|a| a.battery_profile = id_string);
             }
             _ => unreachable!(),
+        }
+
+        // Clearing any manual desktop override AFTER updating assignments avoids a
+        // transient apply of the old assignment before switching to the new one.
+        let current_power = *self.power_rx.borrow();
+        let matches_current = matches!(
+            (state, current_power),
+            ("ac", crate::power_monitor::PowerState::Ac)
+                | ("battery", crate::power_monitor::PowerState::Battery)
+        );
+        if matches_current {
+            self.power_mode_tx
+                .send_if_modified(|pm| pm.clear_override());
         }
 
         if let Ok(mut config) = self.daemon_config.write() {
@@ -613,7 +630,8 @@ brightness = 50
             ":1.42",
         )
         .unwrap();
-        let (_pm_tx, pm_rx) = watch::channel(pm);
+        let (pm_tx, _pm_rx) = watch::channel(pm);
+        let pm_tx = Arc::new(pm_tx);
 
         let iface = ProfileInterface::new(
             store,
@@ -623,7 +641,7 @@ brightness = 50
             power_rx,
             daemon_config,
         )
-        .with_power_mode(pm_rx, PowerProfilesConfig::default(), true);
+        .with_power_mode(pm_tx, PowerProfilesConfig::default(), true);
 
         let resp: PowerModeStateResponse =
             toml::from_str(&iface.get_power_mode_state().unwrap()).unwrap();
@@ -666,9 +684,7 @@ brightness = 50
             ..PowerProfilesConfig::default()
         };
 
-        let mut pm = PowerModeState::new();
-        pm.set_override(crate::power_mode::PowerProfileSlot::Balanced);
-        let (_pm_tx, pm_rx) = watch::channel(pm);
+        let pm_tx = Arc::new(watch::channel(PowerModeState::new()).0);
 
         let iface = ProfileInterface::new(
             store,
@@ -678,7 +694,7 @@ brightness = 50
             power_rx,
             daemon_config,
         )
-        .with_power_mode(pm_rx, slots, true);
+        .with_power_mode(pm_tx.clone(), slots, true);
 
         let make_custom = |id: &str, brightness: u8| {
             format!(
@@ -711,6 +727,9 @@ brightness = {brightness}
         iface.create_profile(&make_custom("custom1", 30)).unwrap();
         iface.create_profile(&make_custom("custom_ac", 30)).unwrap();
         iface.set_active_profile_inner("custom_ac", "ac").unwrap();
+        pm_tx.send_modify(|pm| {
+            pm.set_override(crate::power_mode::PowerProfileSlot::Balanced);
+        });
         let _ = assignments_rx.borrow_and_update();
 
         // Updating the overridden profile nudges assignments_rx.
@@ -726,5 +745,109 @@ brightness = {brightness}
             .update_profile("custom_ac", &make_custom("custom_ac", 80))
             .unwrap();
         assert!(!assignments_rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn set_active_profile_for_current_power_clears_manual_override_and_keeps_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(RwLock::new(ProfileStore::new(dir.path()).unwrap()));
+        let (assignments_tx, assignments_rx) = watch::channel(ProfileAssignments::default());
+        let (config_tx, _config_rx) = watch::channel(FanConfig::default());
+        let applier = Arc::new(ProfileApplier::new(
+            config_tx,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            None,
+        ));
+        let (_power_tx, power_rx) = watch::channel(PowerState::Ac);
+        let daemon_config = Arc::new(std::sync::RwLock::new(
+            crate::config::DaemonConfig::default(),
+        ));
+
+        let mut pm = PowerModeState::new();
+        pm.set_override(crate::power_mode::PowerProfileSlot::Performance);
+        let (pm_tx, pm_rx) = watch::channel(pm);
+        let pm_tx = Arc::new(pm_tx);
+
+        let iface = ProfileInterface::new(
+            store,
+            Arc::new(assignments_tx),
+            assignments_rx,
+            applier,
+            power_rx,
+            daemon_config,
+        )
+        .with_power_mode(pm_tx.clone(), PowerProfilesConfig::default(), true);
+
+        // Changing AC profile while on AC must clear the manual override, and re-adding
+        // a hold stays intact across an AC assignment change if hold was present beforehand.
+        iface.set_active_profile_inner("__quiet__", "ac").unwrap();
+        let state = pm_rx.borrow();
+        assert_eq!(state.manual_override(), None);
+        drop(state);
+
+        // Now set manual override + acquire hold via channel, then change AC assignment:
+        // manual_override clears while holds remain intact.
+        pm_tx.send_modify(|pm| {
+            pm.set_override(crate::power_mode::PowerProfileSlot::Balanced);
+            pm.hold(
+                crate::power_mode::PowerProfileSlot::PowerSaver,
+                "battery saver",
+                "org.example.Saver",
+                ":1.55",
+            )
+            .unwrap();
+        });
+        iface.set_active_profile_inner("__office__", "ac").unwrap();
+        let state = pm_rx.borrow();
+        assert_eq!(state.manual_override(), None);
+        assert_eq!(state.holds().len(), 1);
+    }
+
+    #[test]
+    fn set_active_profile_for_other_power_preserves_manual_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(RwLock::new(ProfileStore::new(dir.path()).unwrap()));
+        let (assignments_tx, assignments_rx) = watch::channel(ProfileAssignments::default());
+        let (config_tx, _config_rx) = watch::channel(FanConfig::default());
+        let applier = Arc::new(ProfileApplier::new(
+            config_tx,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            None,
+        ));
+        let (_power_tx, power_rx) = watch::channel(PowerState::Ac);
+        let daemon_config = Arc::new(std::sync::RwLock::new(
+            crate::config::DaemonConfig::default(),
+        ));
+
+        let mut pm = PowerModeState::new();
+        pm.set_override(crate::power_mode::PowerProfileSlot::Performance);
+        let (pm_tx, pm_rx) = watch::channel(pm);
+        let pm_tx = Arc::new(pm_tx);
+
+        let iface = ProfileInterface::new(
+            store,
+            Arc::new(assignments_tx),
+            assignments_rx,
+            applier,
+            power_rx,
+            daemon_config,
+        )
+        .with_power_mode(pm_tx, PowerProfilesConfig::default(), true);
+
+        iface
+            .set_active_profile_inner("__quiet__", "battery")
+            .unwrap();
+        assert_eq!(
+            pm_rx.borrow().manual_override(),
+            Some(crate::power_mode::PowerProfileSlot::Performance)
+        );
     }
 }

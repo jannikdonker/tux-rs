@@ -66,7 +66,7 @@ pub struct TestDaemon {
     #[allow(dead_code)]
     pub fan_backend: Arc<MockFanBackend>,
     #[allow(dead_code)]
-    pub power_mode_tx: watch::Sender<tux_daemon::power_mode::PowerModeState>,
+    pub power_mode_tx: Arc<watch::Sender<tux_daemon::power_mode::PowerModeState>>,
     #[allow(dead_code)]
     pub power_tx: watch::Sender<tux_daemon::power_monitor::PowerState>,
     shutdown_tx: broadcast::Sender<()>,
@@ -282,8 +282,8 @@ impl TestDaemon {
         ));
 
         let (power_tx, power_rx) = watch::channel(tux_daemon::power_monitor::PowerState::Ac);
-        let (power_mode_tx, power_mode_rx) =
-            watch::channel(tux_daemon::power_mode::PowerModeState::new());
+        let (power_mode_tx, _) = watch::channel(tux_daemon::power_mode::PowerModeState::new());
+        let power_mode_tx = Arc::new(power_mode_tx);
 
         // Start fan engine and extract its failure counter before moving it.
         let engine_backend = fan_backend.clone() as Arc<dyn FanBackend>;
@@ -301,7 +301,7 @@ impl TestDaemon {
 
         let watcher_assignments_rx = assignments_rx.clone();
         let watcher_power_rx = power_rx.clone();
-        let watcher_power_mode_rx = power_mode_rx.clone();
+        let watcher_power_mode_rx = power_mode_tx.subscribe();
 
         let connection = tux_daemon::dbus::serve_on_bus(tux_daemon::dbus::DbusConfig {
             bus_type: tux_daemon::dbus::BusType::Session,
@@ -326,7 +326,7 @@ impl TestDaemon {
             fan_failure_counter,
             manual_pwms_tx,
             gpu_telemetry: None,
-            power_mode_rx,
+            power_mode_tx: power_mode_tx.clone(),
             power_profiles_enabled: true,
         })
         .await

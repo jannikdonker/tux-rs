@@ -207,11 +207,18 @@ impl PowerModeState {
         released
     }
 
+    /// Clear any manual override, returning `true` if one was active.
+    ///
+    /// Leaves active holds intact.
+    pub fn clear_override(&mut self) -> bool {
+        self.manual_override.take().is_some()
+    }
+
     /// Clear any manual override when AC/battery power changes.
     ///
     /// Leaves active holds intact. Returns `true` if an override was cleared.
     pub fn clear_override_on_power_change(&mut self) -> bool {
-        self.manual_override.take().is_some()
+        self.clear_override()
     }
 
     /// Register a profile hold for `power-saver` or `performance`.

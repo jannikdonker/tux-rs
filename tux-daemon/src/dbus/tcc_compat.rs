@@ -308,6 +308,7 @@ mod inner {
         cpu_governor: Option<Arc<CpuGovernor>>,
         #[allow(dead_code)]
         tdp_backend: Option<Arc<dyn TdpBackend>>,
+        power_mode_tx: Arc<watch::Sender<PowerModeState>>,
         power_mode_rx: watch::Receiver<PowerModeState>,
         slots: PowerProfilesConfig,
         mode_reapply_pending: std::sync::Mutex<bool>,
@@ -330,7 +331,7 @@ mod inner {
             cpu_governor: Option<Arc<CpuGovernor>>,
             tdp_backend: Option<Arc<dyn TdpBackend>>,
         ) -> Self {
-            let (_, power_mode_rx) = watch::channel(PowerModeState::new());
+            let (power_mode_tx, power_mode_rx) = watch::channel(PowerModeState::new());
             Self {
                 device_name: device.descriptor.name.to_string(),
                 fan_backend,
@@ -344,6 +345,7 @@ mod inner {
                 gpu_backend,
                 cpu_governor,
                 tdp_backend,
+                power_mode_tx: Arc::new(power_mode_tx),
                 power_mode_rx,
                 slots: PowerProfilesConfig::default(),
                 mode_reapply_pending: std::sync::Mutex::new(false),
@@ -354,10 +356,11 @@ mod inner {
         /// Attach the desktop power-mode watch channel and slot mapping.
         pub fn with_power_mode(
             mut self,
-            power_mode_rx: watch::Receiver<PowerModeState>,
+            power_mode_tx: Arc<watch::Sender<PowerModeState>>,
             slots: PowerProfilesConfig,
         ) -> Self {
-            self.power_mode_rx = power_mode_rx;
+            self.power_mode_rx = power_mode_tx.subscribe();
+            self.power_mode_tx = power_mode_tx;
             self.slots = slots;
             self
         }
@@ -521,6 +524,8 @@ mod inner {
                     "ac" => a.ac_profile = id.clone(),
                     _ => a.battery_profile = id.clone(),
                 });
+                self.power_mode_tx
+                    .send_if_modified(|pm| pm.clear_override());
                 true
             } else {
                 warn!("TCC compat: profile not found by name: {name}");
@@ -537,6 +542,7 @@ mod inner {
                 warn!("TCC compat: profile not found by id: {id}");
                 return false;
             }
+            drop(store);
             let power = *self.power_rx.borrow();
             let id_str = id.to_string();
             match power {
@@ -548,6 +554,8 @@ mod inner {
                         .send_modify(|a| a.battery_profile = id_str);
                 }
             }
+            self.power_mode_tx
+                .send_if_modified(|pm| pm.clear_override());
             true
         }
 
@@ -1149,14 +1157,15 @@ mod inner {
 
         #[test]
         fn get_active_profile_json_respects_override_and_hold() {
-            let (pm_tx, pm_rx) = watch::channel(PowerModeState::new());
+            let (pm_tx, _pm_rx) = watch::channel(PowerModeState::new());
+            let pm_tx = Arc::new(pm_tx);
             let slots = PowerProfilesConfig {
                 power_saver: "custom-1".to_string(),
                 balanced: "default-1".to_string(),
                 performance: "__high_performance__".to_string(),
                 ..PowerProfilesConfig::default()
             };
-            let iface = make_iface().with_power_mode(pm_rx, slots);
+            let iface = make_iface().with_power_mode(pm_tx.clone(), slots);
 
             pm_tx.send_modify(|pm| {
                 pm.set_override(crate::power_mode::PowerProfileSlot::PowerSaver);
@@ -1179,6 +1188,28 @@ mod inner {
                 serde_json::from_str(&iface.get_active_profile_json()).unwrap();
             assert_eq!(profile.id, "__high_performance__");
             assert_eq!(profile.name, "High Performance");
+        }
+
+        #[test]
+        fn set_temp_profile_by_id_clears_manual_override() {
+            let (pm_tx, pm_rx) = watch::channel(PowerModeState::new());
+            let pm_tx = Arc::new(pm_tx);
+            pm_tx.send_modify(|pm| {
+                pm.set_override(crate::power_mode::PowerProfileSlot::PowerSaver);
+            });
+            let slots = PowerProfilesConfig {
+                power_saver: "__max_energy_save__".to_string(),
+                balanced: "default-1".to_string(),
+                performance: "__high_performance__".to_string(),
+                ..PowerProfilesConfig::default()
+            };
+            let iface = make_iface().with_power_mode(pm_tx, slots);
+
+            assert!(iface.set_temp_profile_by_id("custom-1"));
+            assert_eq!(pm_rx.borrow().manual_override(), None);
+            let profile: TccProfile =
+                serde_json::from_str(&iface.get_active_profile_json()).unwrap();
+            assert_eq!(profile.id, "custom-1");
         }
 
         #[test]

@@ -56,3 +56,7 @@
 - Host live rollout (`just ppd-mask`, `just deploy-daemon`, `"balanced"` profile,
   `/etc/tux-daemon/config.toml` update, `just live-test`) skipped because `sudo -n`
   requires a password; exact commands recorded in `worklog-3.md` and `follow_up.toml`.
+- Follow-up after user live rollout: `just live-test` failed when a `powerprofilesctl`
+  manual override stayed active across `Profile.SetActiveProfile`. Fixed by clearing
+  `manual_override` (while preserving holds) whenever `SetActiveProfile` / `TccCompat`
+  updates the current power state's assignment, with unit & integration regression tests.

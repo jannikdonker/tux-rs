@@ -31,6 +31,14 @@ Branch: `feat/gnome-power-profiles` (cut from `feat/ibm15i10-support` at `971401
 - `cargo check -p tux-daemon --no-default-features --features tcc-compat`: passed.
 - `cargo clippy -p tux-daemon --no-default-features --features tcc-compat -- -D warnings`: passed (0 warnings).
 
+## Post-Rollout Live Test Regression Fix
+
+User ran the live rollout (`powerprofilesctl` verified working on AC), then hit a `just live-test` failure (`uniwill_live_regression` failed after `SetActiveProfile`). Inspecting `journalctl -u tux-daemon` + `GetPowerModeState` showed `manual_override = "performance"` remained active from `powerprofilesctl set performance`, causing `auto_switch_loop` to keep applying `office-copy` when `live_regression` activated `live-test-curve` via `Profile.SetActiveProfile(id, "ac")`.
+
+- Added `PowerModeState::clear_override()` (`tux-daemon/src/power_mode.rs`).
+- Wired `power_mode_tx` into `DbusConfig`, `ProfileInterface`, and `TccCompatInterface` (`tux-daemon/src/dbus/{mod.rs,profile.rs,tcc_compat.rs}`) so `SetActiveProfile` for the **current** power state (and `TccCompat` `set_temp_profile` / `set_temp_profile_by_id`) clears `manual_override` after updating `assignments_tx` while keeping active holds intact.
+- Added unit tests in `profile.rs` and `tcc_compat.rs` plus session-bus regression test `set_active_profile_clears_manual_override_on_current_power_state` in `tux-daemon/tests/integration.rs`, and documented the interaction in `docs/power_profiles.md`.
+
 ## Live Host Rollout (`IBM15I10`) — Deferred Pending Interactive `sudo`
 
 `sudo -n true` returned `sudo: a password is required`, so privileged deployment (`just ppd-mask`, `just deploy-daemon`, creating `/etc/tux-daemon/profiles/balanced.toml`, and editing `/etc/tux-daemon/config.toml`) was **not** run in this session (auth checks are never bypassed). `/etc/tux-daemon/profiles/office-copy.toml` and `/etc/tux-daemon/config.toml` were verified read-only so the exact commands below are ready for the user:

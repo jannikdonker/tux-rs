@@ -565,7 +565,7 @@ async fn main() -> anyhow::Result<()> {
         fan_failure_counter,
         manual_pwms_tx,
         gpu_telemetry: Some(Arc::new(gpu::GpuTelemetry::discover())),
-        power_mode_rx: power_mode_rx.clone(),
+        power_mode_tx: power_mode_tx.clone(),
         power_profiles_enabled: power_profiles_handle.is_some(),
     })
     .await?;

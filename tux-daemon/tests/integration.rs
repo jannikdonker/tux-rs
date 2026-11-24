@@ -807,3 +807,69 @@ async fn power_mode_state_signal_and_active_profile_name() {
 
     daemon.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn set_active_profile_clears_manual_override_on_current_power_state() {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use tux_daemon::power_mode::PowerProfileSlot;
+
+    let profile_dir = tempfile::tempdir().unwrap();
+    let device = test_device();
+    let daemon = common::TestDaemon::start(&device, profile_dir.path()).await;
+
+    let profile_proxy = ProfileProxy::new(&daemon.connection).await.unwrap();
+    let system_proxy = SystemProxy::new(&daemon.connection).await.unwrap();
+
+    // Activate manual desktop override on AC.
+    daemon.power_mode_tx.send_modify(|pm| {
+        pm.set_override(PowerProfileSlot::Performance);
+    });
+    assert_eq!(
+        system_proxy.get_active_profile_name().await.unwrap(),
+        "High Performance"
+    );
+
+    // Changing the OTHER power state ("battery" while on AC) keeps the override.
+    profile_proxy
+        .set_active_profile("__quiet__", "battery")
+        .await
+        .unwrap();
+    let after_battery: tux_core::dbus_types::PowerModeStateResponse =
+        toml::from_str(&profile_proxy.get_power_mode_state().await.unwrap()).unwrap();
+    assert_eq!(
+        after_battery.manual_override.as_deref(),
+        Some("performance")
+    );
+    assert_eq!(
+        system_proxy.get_active_profile_name().await.unwrap(),
+        "High Performance"
+    );
+
+    // Changing the CURRENT power state ("ac") clears manual_override and emits PowerModeChanged.
+    let mut signals = profile_proxy.receive_power_mode_changed().await.unwrap();
+    profile_proxy
+        .set_active_profile("__quiet__", "ac")
+        .await
+        .unwrap();
+
+    let sig = tokio::time::timeout(Duration::from_secs(2), signals.next())
+        .await
+        .expect("timed out waiting for PowerModeChanged after SetActiveProfile(ac)")
+        .expect("signal stream ended");
+    let args = sig.args().unwrap();
+    assert_eq!(args.active_slot, "custom");
+    assert_eq!(args.effective_profile_id, "__quiet__");
+
+    let after_ac: tux_core::dbus_types::PowerModeStateResponse =
+        toml::from_str(&profile_proxy.get_power_mode_state().await.unwrap()).unwrap();
+    assert_eq!(after_ac.manual_override, None);
+    assert_eq!(after_ac.effective_profile_id, "__quiet__");
+    assert_eq!(
+        system_proxy.get_active_profile_name().await.unwrap(),
+        "Quiet"
+    );
+
+    daemon.stop().await;
+}

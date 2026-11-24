@@ -86,7 +86,7 @@ pub struct DbusConfig<'a> {
     /// GPU telemetry for `GetGpuInfo`; `None` = hwmon only (tests).
     pub gpu_telemetry: Option<Arc<crate::gpu::GpuTelemetry>>,
     /// Desktop power mode state channel (`PowerProfiles` hold / override overlay).
-    pub power_mode_rx: watch::Receiver<PowerModeState>,
+    pub power_mode_tx: Arc<watch::Sender<PowerModeState>>,
     /// Whether the ppd-compatible D-Bus service is enabled.
     pub power_profiles_enabled: bool,
 }
@@ -118,7 +118,7 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
         fan_failure_counter,
         manual_pwms_tx,
         gpu_telemetry,
-        power_mode_rx,
+        power_mode_tx,
         power_profiles_enabled,
     } = config;
 
@@ -147,7 +147,7 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
     #[cfg(feature = "tcc-compat")]
     let compat_tdp = tdp_backend.clone();
     #[cfg(feature = "tcc-compat")]
-    let compat_power_mode_rx = power_mode_rx.clone();
+    let compat_power_mode_tx = power_mode_tx.clone();
     #[cfg(feature = "tcc-compat")]
     let compat_slots = slots.clone();
 
@@ -167,6 +167,9 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
     let assignments_tx = Arc::new(assignments_tx);
     let keyboard_control_flag = applier.keyboard_control_flag();
 
+    let system_power_mode_rx = power_mode_tx.subscribe();
+    let fan_power_mode_rx = power_mode_tx.subscribe();
+
     let profile_iface = ProfileInterface::new(
         store.clone(),
         assignments_tx,
@@ -175,7 +178,7 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
         power_rx.clone(),
         daemon_config.clone(),
     )
-    .with_power_mode(power_mode_rx.clone(), slots.clone(), power_profiles_enabled);
+    .with_power_mode(power_mode_tx, slots.clone(), power_profiles_enabled);
 
     let settings_iface = SettingsInterface::new(
         device,
@@ -199,11 +202,10 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
     let fan_store = store.clone();
     let fan_assignments_rx = assignments_rx.clone();
     let fan_power_rx = power_rx.clone();
-    let fan_power_mode_rx = power_mode_rx.clone();
     let fan_slots = slots.clone();
 
-    let mut system_iface =
-        SystemInterface::new(power_rx, assignments_rx, store).with_power_mode(power_mode_rx, slots);
+    let mut system_iface = SystemInterface::new(power_rx, assignments_rx, store)
+        .with_power_mode(system_power_mode_rx, slots);
     if let Some(gpus) = gpu_telemetry {
         system_iface = system_iface.with_gpu_telemetry(gpus);
     }
@@ -289,7 +291,7 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
             compat_cpu_governor,
             compat_tdp,
         )
-        .with_power_mode(compat_power_mode_rx, compat_slots);
+        .with_power_mode(compat_power_mode_tx, compat_slots);
         builder = builder.serve_at(OBJECT_PATH, compat)?;
         info!("TCC compatibility interface registered");
     }
