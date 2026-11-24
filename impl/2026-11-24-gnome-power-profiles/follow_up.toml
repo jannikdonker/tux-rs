@@ -32,3 +32,10 @@ status = "done"
 priority = "medium"
 context = "Noticed in Stage 1 review (tux-daemon/src/main.rs): when PowerStateMonitor::new(None) fails (--mock or desktops without /sys/class/power_supply AC online), auto_switch_loop is not spawned."
 reasoning = "Needed in Stage 2 so ppd ActiveProfile switches and holds still apply in --mock and desktop environments. Completed in 1c2a648."
+
+[[task]]
+description = "Run live host rollout on IBM15I10 (just ppd-mask, just deploy-daemon, create balanced profile, configure [power_profiles], test powerprofilesctl + GNOME menu + just live-test)."
+status = "pending"
+priority = "high"
+context = "sudo -n requires an interactive password in the agent session, so host changes were left unapplied."
+reasoning = "Ready-to-run commands are documented in impl/2026-11-24-gnome-power-profiles/worklog-3.md."
