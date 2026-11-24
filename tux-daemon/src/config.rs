@@ -326,4 +326,29 @@ balanced = "my-balanced"
         let deserialized = DaemonConfig::from_toml(&serialized).unwrap();
         assert_eq!(original.power_profiles, deserialized.power_profiles);
     }
+
+    #[test]
+    fn slot_for_profile_matches_configured_slots() {
+        use crate::power_mode::PowerProfileSlot;
+
+        let cfg = PowerProfilesConfig {
+            enabled: true,
+            power_saver: "saver".to_string(),
+            balanced: "balanced".to_string(),
+            performance: "perf".to_string(),
+        };
+        assert_eq!(
+            cfg.slot_for_profile("saver"),
+            Some(PowerProfileSlot::PowerSaver)
+        );
+        assert_eq!(
+            cfg.slot_for_profile("balanced"),
+            Some(PowerProfileSlot::Balanced)
+        );
+        assert_eq!(
+            cfg.slot_for_profile("perf"),
+            Some(PowerProfileSlot::Performance)
+        );
+        assert_eq!(cfg.slot_for_profile("other"), None);
+    }
 }

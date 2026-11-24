@@ -20,13 +20,22 @@ pub enum PowerProfileSlot {
 }
 
 impl PowerProfileSlot {
-    /// All standard slots in priority order (`power-saver`, `balanced`, `performance`).
+    /// All standard slots in display / reverse-lookup order (`power-saver`, `balanced`, `performance`).
     pub const ALL: [Self; 3] = [Self::PowerSaver, Self::Balanced, Self::Performance];
 
     /// Canonical D-Bus slot string.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::PowerSaver => "power-saver",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+
+    /// Corresponding TOML key name under `[power_profiles]`.
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "power_saver",
             Self::Balanced => "balanced",
             Self::Performance => "performance",
         }
@@ -161,10 +170,7 @@ impl PowerModeState {
         if let Some(slot) = self.active_hold_slot().or(self.manual_override) {
             return slot.profile_id(slots);
         }
-        match power_state {
-            PowerState::Ac => &assignments.ac_profile,
-            PowerState::Battery => &assignments.battery_profile,
-        }
+        Self::assigned_profile(assignments, power_state)
     }
 
     /// Resolve the effective D-Bus slot string (`power-saver`, `balanced`,
@@ -178,13 +184,17 @@ impl PowerModeState {
         if let Some(slot) = self.active_hold_slot().or(self.manual_override) {
             return slot.as_str();
         }
-        let assigned = match power_state {
-            PowerState::Ac => &assignments.ac_profile,
-            PowerState::Battery => &assignments.battery_profile,
-        };
+        let assigned = Self::assigned_profile(assignments, power_state);
         slots
             .slot_for_profile(assigned)
             .map_or(CUSTOM_SLOT, PowerProfileSlot::as_str)
+    }
+
+    fn assigned_profile(assignments: &ProfileAssignments, power_state: PowerState) -> &str {
+        match power_state {
+            PowerState::Ac => &assignments.ac_profile,
+            PowerState::Battery => &assignments.battery_profile,
+        }
     }
 
     /// Select a manual override slot.
@@ -613,5 +623,26 @@ mod tests {
 
         assert_eq!(state.release_all(), vec![cb]);
         assert!(state.holds().is_empty());
+    }
+
+    #[test]
+    fn cookie_allocation_skips_zero_and_in_use_cookies_on_wraparound() {
+        let mut state = PowerModeState::new();
+        let c1 = state
+            .hold(PowerProfileSlot::Performance, "first", "app1", ":1.1")
+            .unwrap();
+        assert_eq!(c1, 1);
+
+        state.next_cookie = u32::MAX;
+        let c_max = state
+            .hold(PowerProfileSlot::PowerSaver, "wrap1", "app2", ":1.2")
+            .unwrap();
+        assert_eq!(c_max, u32::MAX);
+
+        // Next allocation wraps past 0 and skips in-use cookie 1 -> picks 2.
+        let c_after_wrap = state
+            .hold(PowerProfileSlot::Performance, "wrap2", "app3", ":1.3")
+            .unwrap();
+        assert_eq!(c_after_wrap, 2);
     }
 }
