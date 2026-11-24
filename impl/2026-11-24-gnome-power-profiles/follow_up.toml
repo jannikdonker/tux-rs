@@ -1,0 +1,27 @@
+[[task]]
+description = "Add polkit authorization for ActiveProfile writes and HoldProfile (ppd uses org.freedesktop.UPower.PowerProfiles.switch-profile / hold-profile)."
+status = "pending"
+priority = "medium"
+context = "tux-daemon has no polkit checks anywhere; any local client can switch profiles via com.tuxedocomputers.tccd."
+reasoning = "Out of scope to keep parity with the existing tux-daemon security posture; should be done daemon-wide, not just for the ppd interface."
+
+[[task]]
+description = "Office profiles use governor 'schedutil', which intel_pstate (active mode) does not offer; the applier silently falls back. Consider fixing the builtin/user profiles to 'powersave'."
+status = "pending"
+priority = "low"
+context = "Journal: \"applied CPU settings from profile 'Office (full power)': governor=schedutil\"; scaling_available_governors on IBM15I10 is 'performance powersave'."
+reasoning = "Noticed while designing the Balanced profile; harmless but misleading in logs and the TUI."
+
+[[task]]
+description = "Optional GNOME Shell extension that shows the actual tux profile name and lists every profile in the quick menu."
+status = "pending"
+priority = "low"
+context = "Stock powerProfiles.js only knows performance/balanced/power-saver."
+reasoning = "User chose stock labels for now (2026-11-24)."
+
+[[task]]
+description = "Edit the [power_profiles] slot mapping from the TUI."
+status = "pending"
+priority = "low"
+context = "Stage 3 only displays the mapping; config.toml editing is the initial path."
+reasoning = "Keep Stage 3 small; promote if it turns out to be trivial."
