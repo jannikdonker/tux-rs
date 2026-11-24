@@ -231,6 +231,33 @@ pub struct DisplayState {
     pub driver: String,
 }
 
+/// Active desktop power-profile hold entry reported in [`PowerModeStateResponse`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PowerModeHoldInfo {
+    pub slot: String,
+    pub reason: String,
+    pub application_id: String,
+}
+
+/// Desktop power mode state (GNOME / KDE `PowerProfiles` overlay) as returned by
+/// D-Bus `GetPowerModeState`.
+///
+/// Note: `holds` MUST remain the last field so `toml` serializes all scalar
+/// keys before `[[holds]]` tables.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct PowerModeStateResponse {
+    pub enabled: bool,
+    pub active_slot: String,
+    pub effective_profile_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_override: Option<String>,
+    pub power_saver: String,
+    pub balanced: String,
+    pub performance: String,
+    #[serde(default)]
+    pub holds: Vec<PowerModeHoldInfo>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,5 +423,50 @@ mod tests {
         let toml_str = toml::to_string(&state).unwrap();
         let decoded: DisplayState = toml::from_str(&toml_str).unwrap();
         assert_eq!(state, decoded);
+    }
+
+    #[test]
+    fn power_mode_state_roundtrip_empty_holds() {
+        let resp = PowerModeStateResponse {
+            enabled: true,
+            active_slot: "balanced".into(),
+            effective_profile_id: "__balanced__".into(),
+            manual_override: None,
+            power_saver: "__max_energy_save__".into(),
+            balanced: "__balanced__".into(),
+            performance: "__office__".into(),
+            holds: vec![],
+        };
+        let toml_str = toml::to_string(&resp).unwrap();
+        let decoded: PowerModeStateResponse = toml::from_str(&toml_str).unwrap();
+        assert_eq!(resp, decoded);
+    }
+
+    #[test]
+    fn power_mode_state_roundtrip_with_override_and_holds() {
+        let resp = PowerModeStateResponse {
+            enabled: true,
+            active_slot: "power-saver".into(),
+            effective_profile_id: "__max_energy_save__".into(),
+            manual_override: Some("performance".into()),
+            power_saver: "__max_energy_save__".into(),
+            balanced: "__balanced__".into(),
+            performance: "__office__".into(),
+            holds: vec![
+                PowerModeHoldInfo {
+                    slot: "performance".into(),
+                    reason: "Compiling project".into(),
+                    application_id: "org.example.Builder".into(),
+                },
+                PowerModeHoldInfo {
+                    slot: "power-saver".into(),
+                    reason: "Low battery".into(),
+                    application_id: "org.gnome.SettingsDaemon.Power".into(),
+                },
+            ],
+        };
+        let toml_str = toml::to_string(&resp).unwrap();
+        let decoded: PowerModeStateResponse = toml::from_str(&toml_str).unwrap();
+        assert_eq!(resp, decoded);
     }
 }

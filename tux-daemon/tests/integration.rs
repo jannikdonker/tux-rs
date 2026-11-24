@@ -44,6 +44,14 @@ trait Profile {
     fn delete_profile(&self, id: &str) -> zbus::Result<()>;
     fn copy_profile(&self, id: &str) -> zbus::Result<String>;
     fn set_active_profile(&self, id: &str, state: &str) -> zbus::Result<()>;
+    fn get_power_mode_state(&self) -> zbus::Result<String>;
+
+    #[zbus(signal)]
+    fn power_mode_changed(
+        &self,
+        active_slot: String,
+        effective_profile_id: String,
+    ) -> zbus::Result<()>;
 }
 
 /// D-Bus proxy for the Device interface (properties only).
@@ -72,6 +80,7 @@ trait Device {
 trait System {
     fn get_power_state(&self) -> zbus::Result<String>;
     fn get_gpu_info(&self) -> zbus::Result<String>;
+    fn get_active_profile_name(&self) -> zbus::Result<String>;
 }
 
 /// D-Bus proxy for the Settings interface.
@@ -669,6 +678,89 @@ async fn capabilities_no_gpu_when_no_backend() {
     assert!(
         !caps.gpu_control,
         "capabilities must report gpu_control=false when no GPU backend is present"
+    );
+
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn power_mode_state_signal_and_active_profile_name() {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use tux_daemon::power_mode::PowerProfileSlot;
+
+    let profile_dir = tempfile::tempdir().unwrap();
+    let device = test_device();
+    let daemon = common::TestDaemon::start(&device, profile_dir.path()).await;
+
+    let profile_proxy = ProfileProxy::new(&daemon.connection).await.unwrap();
+    let system_proxy = SystemProxy::new(&daemon.connection).await.unwrap();
+
+    // Initial state on AC defaults to __office__, which maps to the balanced slot.
+    let initial_toml = profile_proxy.get_power_mode_state().await.unwrap();
+    let initial: tux_core::dbus_types::PowerModeStateResponse =
+        toml::from_str(&initial_toml).unwrap();
+    assert!(initial.enabled);
+    assert_eq!(initial.active_slot, "balanced");
+    assert_eq!(initial.effective_profile_id, "__office__");
+    assert_eq!(initial.manual_override, None);
+    assert!(initial.holds.is_empty());
+    assert_eq!(
+        system_proxy.get_active_profile_name().await.unwrap(),
+        "Office"
+    );
+
+    let mut signals = profile_proxy.receive_power_mode_changed().await.unwrap();
+
+    // Manual override to power-saver must emit PowerModeChanged and update System name.
+    daemon.power_mode_tx.send_modify(|pm| {
+        pm.set_override(PowerProfileSlot::PowerSaver);
+    });
+
+    let sig = tokio::time::timeout(Duration::from_secs(2), signals.next())
+        .await
+        .expect("timed out waiting for PowerModeChanged")
+        .expect("signal stream ended");
+    let args = sig.args().unwrap();
+    assert_eq!(args.active_slot, "power-saver");
+    assert_eq!(args.effective_profile_id, "__max_energy_save__");
+
+    let overridden: tux_core::dbus_types::PowerModeStateResponse =
+        toml::from_str(&profile_proxy.get_power_mode_state().await.unwrap()).unwrap();
+    assert_eq!(overridden.manual_override.as_deref(), Some("power-saver"));
+    assert_eq!(
+        system_proxy.get_active_profile_name().await.unwrap(),
+        "Max Energy Save"
+    );
+
+    // Performance hold overrides manual power-saver override (__high_performance__ / "High Performance").
+    daemon.power_mode_tx.send_modify(|pm| {
+        pm.hold(
+            PowerProfileSlot::Performance,
+            "benchmark",
+            "org.example.Bench",
+            ":1.99",
+        )
+        .unwrap();
+    });
+
+    let sig2 = tokio::time::timeout(Duration::from_secs(2), signals.next())
+        .await
+        .expect("timed out waiting for PowerModeChanged after hold")
+        .expect("signal stream ended");
+    let args2 = sig2.args().unwrap();
+    assert_eq!(args2.active_slot, "performance");
+    assert_eq!(args2.effective_profile_id, "__high_performance__");
+
+    let held: tux_core::dbus_types::PowerModeStateResponse =
+        toml::from_str(&profile_proxy.get_power_mode_state().await.unwrap()).unwrap();
+    assert_eq!(held.holds.len(), 1);
+    assert_eq!(held.holds[0].slot, "performance");
+    assert_eq!(held.holds[0].application_id, "org.example.Bench");
+    assert_eq!(
+        system_proxy.get_active_profile_name().await.unwrap(),
+        "High Performance"
     );
 
     daemon.stop().await;

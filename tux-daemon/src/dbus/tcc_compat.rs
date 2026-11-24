@@ -21,11 +21,12 @@ mod inner {
     use tux_core::profile::TuxProfile;
 
     use crate::charging::ChargingBackend;
-    use crate::config::ProfileAssignments;
+    use crate::config::{PowerProfilesConfig, ProfileAssignments};
     use crate::cpu::governor::CpuGovernor;
     use crate::cpu::tdp::TdpBackend;
     use crate::gpu::GpuPowerBackend;
     use crate::hid::{KeyboardLed, SharedKeyboard};
+    use crate::power_mode::PowerModeState;
     use crate::power_monitor::PowerState;
     use crate::profile_store::ProfileStore;
 
@@ -307,6 +308,8 @@ mod inner {
         cpu_governor: Option<Arc<CpuGovernor>>,
         #[allow(dead_code)]
         tdp_backend: Option<Arc<dyn TdpBackend>>,
+        power_mode_rx: watch::Receiver<PowerModeState>,
+        slots: PowerProfilesConfig,
         mode_reapply_pending: std::sync::Mutex<bool>,
         sensor_data_collection: std::sync::Mutex<bool>,
     }
@@ -327,6 +330,7 @@ mod inner {
             cpu_governor: Option<Arc<CpuGovernor>>,
             tdp_backend: Option<Arc<dyn TdpBackend>>,
         ) -> Self {
+            let (_, power_mode_rx) = watch::channel(PowerModeState::new());
             Self {
                 device_name: device.descriptor.name.to_string(),
                 fan_backend,
@@ -340,9 +344,22 @@ mod inner {
                 gpu_backend,
                 cpu_governor,
                 tdp_backend,
+                power_mode_rx,
+                slots: PowerProfilesConfig::default(),
                 mode_reapply_pending: std::sync::Mutex::new(false),
                 sensor_data_collection: std::sync::Mutex::new(false),
             }
+        }
+
+        /// Attach the desktop power-mode watch channel and slot mapping.
+        pub fn with_power_mode(
+            mut self,
+            power_mode_rx: watch::Receiver<PowerModeState>,
+            slots: PowerProfilesConfig,
+        ) -> Self {
+            self.power_mode_rx = power_mode_rx;
+            self.slots = slots;
+            self
         }
 
         fn list_profiles_inner(&self) -> Vec<TuxProfile> {
@@ -355,11 +372,11 @@ mod inner {
         fn active_profile_inner(&self) -> Option<TuxProfile> {
             let assignments = self.assignments_rx.borrow().clone();
             let power = *self.power_rx.borrow();
-            let id = match power {
-                PowerState::Ac => &assignments.ac_profile,
-                PowerState::Battery => &assignments.battery_profile,
-            };
-            self.store.read().ok()?.get(id).cloned()
+            let power_mode = self.power_mode_rx.borrow().clone();
+            let id = power_mode
+                .effective_profile(&assignments, power, &self.slots)
+                .to_string();
+            self.store.read().ok()?.get(&id).cloned()
         }
 
         fn nvidia_power_limits(&self) -> Option<(f64, f64)> {

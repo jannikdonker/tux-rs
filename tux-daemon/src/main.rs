@@ -513,8 +513,11 @@ async fn main() -> anyhow::Result<()> {
 
     let pp_assignments_rx = assignments_rx.clone();
     let pp_power_rx = power_rx.clone();
+    let sig_assignments_rx = assignments_rx.clone();
+    let sig_power_rx = power_rx.clone();
+    let sig_power_mode_rx = power_mode_rx.clone();
 
-    let _conn = dbus::serve_on_bus(dbus::DbusConfig {
+    let conn = dbus::serve_on_bus(dbus::DbusConfig {
         bus_type: dbus::BusType::System,
         device: &device,
         fan_backend: backend.clone(),
@@ -535,8 +538,19 @@ async fn main() -> anyhow::Result<()> {
         fan_failure_counter,
         manual_pwms_tx,
         gpu_telemetry: Some(Arc::new(gpu::GpuTelemetry::discover())),
+        power_mode_rx: power_mode_rx.clone(),
+        power_profiles_enabled,
     })
     .await?;
+
+    let mut power_mode_signal_handle = dbus::spawn_power_mode_signal_watcher(
+        conn.clone(),
+        sig_power_mode_rx,
+        sig_assignments_rx,
+        sig_power_rx,
+        config.power_profiles.clone(),
+        shutdown_tx.subscribe(),
+    );
 
     let power_profiles_handle = if power_profiles_enabled {
         match dbus::power_profiles::serve_on_bus(dbus::power_profiles::PowerProfilesDeps {
@@ -630,6 +644,16 @@ async fn main() -> anyhow::Result<()> {
 
     if let Some(pp) = power_profiles_handle {
         pp.shutdown().await;
+    }
+
+    if tokio::time::timeout(
+        tokio::time::Duration::from_secs(2),
+        &mut power_mode_signal_handle,
+    )
+    .await
+    .is_err()
+    {
+        power_mode_signal_handle.abort();
     }
 
     // Wait for engine to finish (it restores auto mode itself).

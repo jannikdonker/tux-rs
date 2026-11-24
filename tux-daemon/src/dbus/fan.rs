@@ -9,7 +9,8 @@ use zbus::interface;
 use tux_core::backend::fan::FanBackend;
 use tux_core::fan_curve::{FanConfig, FanMode};
 
-use crate::config::ProfileAssignments;
+use crate::config::{PowerProfilesConfig, ProfileAssignments};
+use crate::power_mode::PowerModeState;
 use crate::power_monitor::PowerState;
 use crate::profile_store::ProfileStore;
 
@@ -21,6 +22,8 @@ pub struct FanInterface {
     store: Arc<std::sync::RwLock<ProfileStore>>,
     assignments_rx: watch::Receiver<ProfileAssignments>,
     power_rx: watch::Receiver<PowerState>,
+    power_mode_rx: watch::Receiver<PowerModeState>,
+    slots: PowerProfilesConfig,
     /// Shared counter of consecutive fan-engine temp-read failures.
     failure_counter: Arc<AtomicU32>,
     /// Sends per-fan manual PWM setpoints to the fan engine for re-application
@@ -41,6 +44,7 @@ pub struct FanInterfaceDeps {
 
 impl FanInterface {
     pub fn new(deps: FanInterfaceDeps) -> Self {
+        let (_, power_mode_rx) = watch::channel(PowerModeState::new());
         Self {
             backend: deps.backend,
             config_tx: deps.config_tx,
@@ -48,21 +52,34 @@ impl FanInterface {
             store: deps.store,
             assignments_rx: deps.assignments_rx,
             power_rx: deps.power_rx,
+            power_mode_rx,
+            slots: PowerProfilesConfig::default(),
             failure_counter: deps.failure_counter,
             manual_pwms_tx: deps.manual_pwms_tx,
         }
     }
 
-    /// Persist the current fan config to the active profile on disk.
+    /// Attach the desktop power-mode watch channel and slot mapping.
+    pub fn with_power_mode(
+        mut self,
+        power_mode_rx: watch::Receiver<PowerModeState>,
+        slots: PowerProfilesConfig,
+    ) -> Self {
+        self.power_mode_rx = power_mode_rx;
+        self.slots = slots;
+        self
+    }
+
+    /// Persist the current fan config to the effective active profile on disk.
     fn persist_to_active_profile(&self, config: &FanConfig) {
-        let assignments = self.assignments_rx.borrow();
+        let assignments = self.assignments_rx.borrow().clone();
         let power = *self.power_rx.borrow();
-        let active_id = match power {
-            PowerState::Ac => &assignments.ac_profile,
-            PowerState::Battery => &assignments.battery_profile,
-        };
+        let power_mode = self.power_mode_rx.borrow().clone();
+        let active_id = power_mode
+            .effective_profile(&assignments, power, &self.slots)
+            .to_string();
         if let Ok(mut store) = self.store.write() {
-            if let Err(e) = store.update_fan_settings(active_id, config) {
+            if let Err(e) = store.update_fan_settings(&active_id, config) {
                 tracing::warn!("failed to persist fan curve to profile '{active_id}': {e}");
             } else {
                 tracing::debug!("persisted fan curve to active profile '{active_id}'");
@@ -472,5 +489,62 @@ mod tests {
     fn set_fan_mode_invalid() {
         let (_backend, iface) = make_fan_iface(1);
         assert!(iface.set_fan_mode("turbo").is_err());
+    }
+
+    #[test]
+    fn persist_to_active_profile_uses_effective_overridden_profile() {
+        let backend = Arc::new(MockFanBackend::new(1));
+        let (config_tx, config_rx) = watch::channel(FanConfig::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = ProfileStore::new(tmp.path()).unwrap();
+        let custom = tux_core::profile::TuxProfile {
+            id: "custom_balanced".into(),
+            name: "Custom Balanced".into(),
+            is_default: false,
+            fan: tux_core::profile::FanProfileSettings {
+                min_speed_percent: 10,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        store.create(custom).unwrap();
+        let store = Arc::new(std::sync::RwLock::new(store));
+
+        let (_atx, arx) = watch::channel(ProfileAssignments::default());
+        let (_ptx, prx) = watch::channel(PowerState::Ac);
+        let failure_counter = Arc::new(AtomicU32::new(0));
+        let (manual_pwms_tx, _manual_pwms_rx) = watch::channel(Vec::<u8>::new());
+
+        let mut pm = PowerModeState::new();
+        pm.set_override(crate::power_mode::PowerProfileSlot::Balanced);
+        let (_pm_tx, pm_rx) = watch::channel(pm);
+        let slots = PowerProfilesConfig {
+            balanced: "custom_balanced".into(),
+            ..PowerProfilesConfig::default()
+        };
+
+        let iface = FanInterface::new(FanInterfaceDeps {
+            backend: backend as Arc<dyn FanBackend>,
+            config_tx,
+            config_rx,
+            store: store.clone(),
+            assignments_rx: arx,
+            power_rx: prx,
+            failure_counter,
+            manual_pwms_tx,
+        })
+        .with_power_mode(pm_rx, slots);
+
+        let updated_fan = FanConfig {
+            min_speed_percent: 42,
+            ..FanConfig::default()
+        };
+        iface.persist_to_active_profile(&updated_fan);
+
+        let guard = store.read().unwrap();
+        assert_eq!(
+            guard.get("custom_balanced").unwrap().fan.min_speed_percent,
+            42
+        );
     }
 }

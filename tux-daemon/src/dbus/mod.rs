@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{debug, info, warn};
 use zbus::connection::Builder;
 
 use tux_core::backend::fan::FanBackend;
@@ -12,12 +12,13 @@ use tux_core::dmi::DetectedDevice;
 use tux_core::fan_curve::FanConfig;
 
 use crate::charging::ChargingBackend;
-use crate::config::ProfileAssignments;
+use crate::config::{PowerProfilesConfig, ProfileAssignments};
 use crate::cpu::governor::CpuGovernor;
 use crate::cpu::tdp::TdpBackend;
 use crate::display::SharedDisplay;
 use crate::gpu::GpuPowerBackend;
 use crate::hid::SharedKeyboard;
+use crate::power_mode::PowerModeState;
 use crate::power_monitor::PowerState;
 use crate::profile_apply::ProfileApplier;
 use crate::profile_store::ProfileStore;
@@ -84,6 +85,10 @@ pub struct DbusConfig<'a> {
     pub manual_pwms_tx: tokio::sync::watch::Sender<Vec<u8>>,
     /// GPU telemetry for `GetGpuInfo`; `None` = hwmon only (tests).
     pub gpu_telemetry: Option<Arc<crate::gpu::GpuTelemetry>>,
+    /// Desktop power mode state channel (`PowerProfiles` hold / override overlay).
+    pub power_mode_rx: watch::Receiver<PowerModeState>,
+    /// Whether the ppd-compatible D-Bus service is enabled.
+    pub power_profiles_enabled: bool,
 }
 
 /// Build and start the D-Bus connection on the specified bus.
@@ -113,7 +118,14 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
         fan_failure_counter,
         manual_pwms_tx,
         gpu_telemetry,
+        power_mode_rx,
+        power_profiles_enabled,
     } = config;
+
+    let slots = daemon_config
+        .read()
+        .map(|c| c.power_profiles.clone())
+        .unwrap_or_default();
 
     // Clone resources needed by the TCC compat interface before they're consumed.
     #[cfg(feature = "tcc-compat")]
@@ -134,6 +146,10 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
     let compat_cpu_governor = cpu_governor.clone();
     #[cfg(feature = "tcc-compat")]
     let compat_tdp = tdp_backend.clone();
+    #[cfg(feature = "tcc-compat")]
+    let compat_power_mode_rx = power_mode_rx.clone();
+    #[cfg(feature = "tcc-compat")]
+    let compat_slots = slots.clone();
 
     let device_iface = DeviceInterface::new(
         device.descriptor.name.to_string(),
@@ -153,7 +169,8 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
         applier,
         power_rx.clone(),
         daemon_config.clone(),
-    );
+    )
+    .with_power_mode(power_mode_rx.clone(), power_profiles_enabled);
 
     let settings_iface = SettingsInterface::new(
         device,
@@ -177,8 +194,11 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
     let fan_store = store.clone();
     let fan_assignments_rx = assignments_rx.clone();
     let fan_power_rx = power_rx.clone();
+    let fan_power_mode_rx = power_mode_rx.clone();
+    let fan_slots = slots.clone();
 
-    let mut system_iface = SystemInterface::new(power_rx, assignments_rx, store);
+    let mut system_iface =
+        SystemInterface::new(power_rx, assignments_rx, store).with_power_mode(power_mode_rx, slots);
     if let Some(gpus) = gpu_telemetry {
         system_iface = system_iface.with_gpu_telemetry(gpus);
     }
@@ -204,7 +224,8 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
             power_rx: fan_power_rx,
             failure_counter: fan_failure_counter,
             manual_pwms_tx,
-        });
+        })
+        .with_power_mode(fan_power_mode_rx, fan_slots);
         builder = builder.serve_at(OBJECT_PATH, fan_iface)?;
     }
 
@@ -262,7 +283,8 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
             compat_gpu,
             compat_cpu_governor,
             compat_tdp,
-        );
+        )
+        .with_power_mode(compat_power_mode_rx, compat_slots);
         builder = builder.serve_at(OBJECT_PATH, compat)?;
         info!("TCC compatibility interface registered");
     }
@@ -271,4 +293,87 @@ pub async fn serve_on_bus(config: DbusConfig<'_>) -> zbus::Result<zbus::Connecti
 
     info!("D-Bus service registered as {BUS_NAME} at {OBJECT_PATH}");
     Ok(conn)
+}
+
+fn snapshot_power_mode_pair(
+    power_mode_rx: &watch::Receiver<PowerModeState>,
+    assignments_rx: &watch::Receiver<ProfileAssignments>,
+    power_rx: &watch::Receiver<PowerState>,
+    slots: &PowerProfilesConfig,
+) -> (&'static str, String) {
+    let power_mode = power_mode_rx.borrow().clone();
+    let assignments = assignments_rx.borrow().clone();
+    let power = *power_rx.borrow();
+    let active_slot = power_mode.active_slot(&assignments, power, slots);
+    let effective_id = power_mode
+        .effective_profile(&assignments, power, slots)
+        .to_string();
+    (active_slot, effective_id)
+}
+
+/// Spawn a watcher that emits `com.tuxedocomputers.tccd.Profile.PowerModeChanged`
+/// whenever the effective `(active_slot, effective_profile_id)` changes.
+pub fn spawn_power_mode_signal_watcher(
+    conn: zbus::Connection,
+    mut power_mode_rx: watch::Receiver<PowerModeState>,
+    mut assignments_rx: watch::Receiver<ProfileAssignments>,
+    mut power_rx: watch::Receiver<PowerState>,
+    slots: PowerProfilesConfig,
+    mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = power_mode_rx.borrow_and_update();
+        let _ = assignments_rx.borrow_and_update();
+        let _ = power_rx.borrow_and_update();
+        let mut last = snapshot_power_mode_pair(&power_mode_rx, &assignments_rx, &power_rx, &slots);
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.recv() => break,
+                res = power_mode_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                res = assignments_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                res = power_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            }
+
+            let current =
+                snapshot_power_mode_pair(&power_mode_rx, &assignments_rx, &power_rx, &slots);
+            if current == last {
+                continue;
+            }
+            last = current;
+
+            match conn
+                .object_server()
+                .interface::<_, ProfileInterface>(OBJECT_PATH)
+                .await
+            {
+                Ok(iface_ref) => {
+                    if let Err(e) = ProfileInterface::power_mode_changed(
+                        iface_ref.signal_emitter(),
+                        last.0,
+                        &last.1,
+                    )
+                    .await
+                    {
+                        debug!("failed to emit PowerModeChanged signal: {e}");
+                    }
+                }
+                Err(e) => {
+                    warn!("failed to look up ProfileInterface for PowerModeChanged: {e}");
+                }
+            }
+        }
+    })
 }

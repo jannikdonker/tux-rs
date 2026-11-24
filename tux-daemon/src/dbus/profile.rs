@@ -6,10 +6,11 @@ use tokio::sync::watch;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
 
-use crate::config::ProfileAssignments;
-use crate::power_monitor::PowerState;
+use crate::config::{PowerProfilesConfig, ProfileAssignments};
+use crate::power_mode::PowerModeState;
 use crate::profile_apply::ProfileApplier;
 use crate::profile_store::ProfileStore;
+use tux_core::dbus_types::{PowerModeHoldInfo, PowerModeStateResponse};
 use tux_core::profile::TuxProfile;
 
 /// D-Bus object implementing the Profile interface.
@@ -17,13 +18,14 @@ pub struct ProfileInterface {
     store: Arc<RwLock<ProfileStore>>,
     assignments_tx: Arc<watch::Sender<ProfileAssignments>>,
     assignments_rx: watch::Receiver<ProfileAssignments>,
-    // Keep applier and power_rx in the struct for potential future use
+    // Keep applier in the struct for potential future use
     // and to maintain the public constructor API used by tests.
     #[allow(dead_code)]
     applier: Arc<ProfileApplier>,
-    #[allow(dead_code)]
-    power_rx: watch::Receiver<PowerState>,
+    power_rx: watch::Receiver<crate::power_monitor::PowerState>,
     daemon_config: Arc<std::sync::RwLock<crate::config::DaemonConfig>>,
+    power_mode_rx: watch::Receiver<PowerModeState>,
+    power_profiles_enabled: bool,
 }
 
 impl ProfileInterface {
@@ -32,9 +34,10 @@ impl ProfileInterface {
         assignments_tx: Arc<watch::Sender<ProfileAssignments>>,
         assignments_rx: watch::Receiver<ProfileAssignments>,
         applier: Arc<ProfileApplier>,
-        power_rx: watch::Receiver<PowerState>,
+        power_rx: watch::Receiver<crate::power_monitor::PowerState>,
         daemon_config: Arc<std::sync::RwLock<crate::config::DaemonConfig>>,
     ) -> Self {
+        let (_, power_mode_rx) = watch::channel(PowerModeState::new());
         Self {
             store,
             assignments_tx,
@@ -42,7 +45,40 @@ impl ProfileInterface {
             applier,
             power_rx,
             daemon_config,
+            power_mode_rx,
+            power_profiles_enabled: false,
         }
+    }
+
+    /// Attach the desktop power-mode watch channel and enabled flag.
+    pub fn with_power_mode(
+        mut self,
+        power_mode_rx: watch::Receiver<PowerModeState>,
+        enabled: bool,
+    ) -> Self {
+        self.power_mode_rx = power_mode_rx;
+        self.power_profiles_enabled = enabled;
+        self
+    }
+
+    /// Compute `(active_slot, effective_profile_id, power_mode_snapshot, slots)`
+    /// sequentially so no two `watch::Ref` borrows overlap.
+    fn resolve_power_mode_snapshot(&self) -> (String, String, PowerModeState, PowerProfilesConfig) {
+        let slots = self
+            .daemon_config
+            .read()
+            .map(|c| c.power_profiles.clone())
+            .unwrap_or_default();
+        let assignments = self.assignments_rx.borrow().clone();
+        let power = *self.power_rx.borrow();
+        let power_mode = self.power_mode_rx.borrow().clone();
+        let active_slot = power_mode
+            .active_slot(&assignments, power, &slots)
+            .to_string();
+        let effective_id = power_mode
+            .effective_profile(&assignments, power, &slots)
+            .to_string();
+        (active_slot, effective_id, power_mode, slots)
     }
 
     /// Core logic for setting the active profile — used by D-Bus method and tests.
@@ -158,17 +194,12 @@ impl ProfileInterface {
             .write()
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
         store.update(id, profile).map_err(map_io_error)?;
+        drop(store);
 
-        // If the updated profile is currently active, re-apply it to hardware
-        // by nudging the assignments watcher (triggers auto_switch_loop).
-        let assignments = self.assignments_rx.borrow();
-        let power = *self.power_rx.borrow();
-        let active_id = match power {
-            PowerState::Ac => &assignments.ac_profile,
-            PowerState::Battery => &assignments.battery_profile,
-        };
-        if active_id == id {
-            drop(assignments);
+        // If the updated profile is currently active (respecting holds and
+        // overrides), re-apply it to hardware by nudging the assignments watcher.
+        let (_slot, effective_id, _pm, _slots) = self.resolve_power_mode_snapshot();
+        if effective_id == id {
             // send_modify with identity triggers changed() notification.
             self.assignments_tx.send_modify(|_| {});
         }
@@ -220,6 +251,32 @@ impl ProfileInterface {
         toml::to_string(&assignments).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
     }
 
+    /// Get the desktop power mode state (slots, active override, and holds) as TOML.
+    fn get_power_mode_state(&self) -> zbus::fdo::Result<String> {
+        let (active_slot, effective_profile_id, power_mode, slots) =
+            self.resolve_power_mode_snapshot();
+        let holds = power_mode
+            .holds()
+            .iter()
+            .map(|h| PowerModeHoldInfo {
+                slot: h.slot.as_str().to_string(),
+                reason: h.reason.clone(),
+                application_id: h.application_id.clone(),
+            })
+            .collect();
+        let resp = PowerModeStateResponse {
+            enabled: self.power_profiles_enabled,
+            active_slot,
+            effective_profile_id,
+            manual_override: power_mode.manual_override().map(|s| s.as_str().to_string()),
+            power_saver: slots.power_saver,
+            balanced: slots.balanced,
+            performance: slots.performance,
+            holds,
+        };
+        toml::to_string(&resp).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
     /// Signal emitted on profile activation.
     #[zbus(signal)]
     async fn profile_changed(
@@ -227,11 +284,20 @@ impl ProfileInterface {
         profile_id: &str,
         state: &str,
     ) -> zbus::Result<()>;
+
+    /// Signal emitted when desktop power-mode slot or effective profile changes.
+    #[zbus(signal)]
+    pub async fn power_mode_changed(
+        signal_emitter: &zbus::object_server::SignalEmitter<'_>,
+        active_slot: &str,
+        effective_profile_id: &str,
+    ) -> zbus::Result<()>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::power_monitor::PowerState;
     use tux_core::fan_curve::FanConfig;
 
     #[derive(serde::Deserialize)]
@@ -505,5 +571,142 @@ brightness = 50
 
         let err = iface.create_profile("not valid toml {{{").unwrap_err();
         assert!(err.to_string().contains("InvalidProfile"));
+    }
+
+    #[test]
+    fn get_power_mode_state_default_and_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (iface, _rx) = make_test_iface(dir.path());
+
+        let resp: PowerModeStateResponse =
+            toml::from_str(&iface.get_power_mode_state().unwrap()).unwrap();
+        assert!(!resp.enabled);
+        assert_eq!(resp.active_slot, "balanced");
+        assert_eq!(resp.effective_profile_id, "__office__");
+        assert_eq!(resp.manual_override, None);
+        assert!(resp.holds.is_empty());
+    }
+
+    #[test]
+    fn get_power_mode_state_with_override_and_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(RwLock::new(ProfileStore::new(dir.path()).unwrap()));
+        let (assignments_tx, assignments_rx) = watch::channel(ProfileAssignments::default());
+        let (config_tx, _config_rx) = watch::channel(FanConfig::default());
+        let applier = Arc::new(ProfileApplier::new(
+            config_tx,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            None,
+        ));
+        let (_power_tx, power_rx) = watch::channel(crate::power_monitor::PowerState::Ac);
+        let daemon_config = Arc::new(std::sync::RwLock::new(
+            crate::config::DaemonConfig::default(),
+        ));
+        let mut pm = PowerModeState::new();
+        pm.set_override(crate::power_mode::PowerProfileSlot::Performance);
+        pm.hold(
+            crate::power_mode::PowerProfileSlot::PowerSaver,
+            "Low battery",
+            "org.gnome.SettingsDaemon.Power",
+            ":1.42",
+        )
+        .unwrap();
+        let (_pm_tx, pm_rx) = watch::channel(pm);
+
+        let iface = ProfileInterface::new(
+            store,
+            Arc::new(assignments_tx),
+            assignments_rx,
+            applier,
+            power_rx,
+            daemon_config,
+        )
+        .with_power_mode(pm_rx, true);
+
+        let resp: PowerModeStateResponse =
+            toml::from_str(&iface.get_power_mode_state().unwrap()).unwrap();
+        assert!(resp.enabled);
+        assert_eq!(resp.active_slot, "power-saver");
+        assert_eq!(resp.effective_profile_id, "__max_energy_save__");
+        assert_eq!(resp.manual_override.as_deref(), Some("performance"));
+        assert_eq!(resp.holds.len(), 1);
+        assert_eq!(resp.holds[0].slot, "power-saver");
+        assert_eq!(resp.holds[0].reason, "Low battery");
+        assert_eq!(
+            resp.holds[0].application_id,
+            "org.gnome.SettingsDaemon.Power"
+        );
+    }
+
+    #[test]
+    fn update_profile_nudges_assignments_when_overridden_profile_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(RwLock::new(ProfileStore::new(dir.path()).unwrap()));
+        // AC points to __office__, but balanced slot is overridden to custom1.
+        let (assignments_tx, mut assignments_rx) = watch::channel(ProfileAssignments::default());
+        let _ = assignments_rx.borrow_and_update();
+        let (config_tx, _config_rx) = watch::channel(FanConfig::default());
+        let applier = Arc::new(ProfileApplier::new(
+            config_tx,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            None,
+        ));
+        let (_power_tx, power_rx) = watch::channel(crate::power_monitor::PowerState::Ac);
+        let mut cfg = crate::config::DaemonConfig::default();
+        cfg.power_profiles.balanced = "custom1".into();
+        let daemon_config = Arc::new(std::sync::RwLock::new(cfg));
+
+        let mut pm = PowerModeState::new();
+        pm.set_override(crate::power_mode::PowerProfileSlot::Balanced);
+        let (_pm_tx, pm_rx) = watch::channel(pm);
+
+        let iface = ProfileInterface::new(
+            store,
+            Arc::new(assignments_tx),
+            assignments_rx.clone(),
+            applier,
+            power_rx,
+            daemon_config,
+        )
+        .with_power_mode(pm_rx, true);
+
+        let create_toml = r#"
+id = "custom1"
+name = "Balanced Custom"
+description = "Test"
+is_default = false
+
+[fan]
+enabled = true
+mode = "Auto"
+min_speed_percent = 0
+max_speed_percent = 100
+curve = []
+
+[cpu]
+governor = "powersave"
+no_turbo = false
+
+[keyboard]
+brightness = 30
+
+[display]
+
+[charging]
+"#;
+        iface.create_profile(create_toml).unwrap();
+        assert!(!assignments_rx.has_changed().unwrap());
+
+        let update_toml = create_toml.replace("brightness = 30", "brightness = 60");
+        iface.update_profile("custom1", &update_toml).unwrap();
+        assert!(assignments_rx.has_changed().unwrap());
     }
 }

@@ -65,8 +65,13 @@ pub struct TestDaemon {
     pub connection: Connection,
     #[allow(dead_code)]
     pub fan_backend: Arc<MockFanBackend>,
+    #[allow(dead_code)]
+    pub power_mode_tx: watch::Sender<tux_daemon::power_mode::PowerModeState>,
+    #[allow(dead_code)]
+    pub power_tx: watch::Sender<tux_daemon::power_monitor::PowerState>,
     shutdown_tx: broadcast::Sender<()>,
     engine_handle: Option<tokio::task::JoinHandle<()>>,
+    power_mode_watcher: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// A mock charging backend for E2E testing.
@@ -276,7 +281,9 @@ impl TestDaemon {
             None, // no display
         ));
 
-        let (_power_tx, power_rx) = watch::channel(tux_daemon::power_monitor::PowerState::Ac);
+        let (power_tx, power_rx) = watch::channel(tux_daemon::power_monitor::PowerState::Ac);
+        let (power_mode_tx, power_mode_rx) =
+            watch::channel(tux_daemon::power_mode::PowerModeState::new());
 
         // Start fan engine and extract its failure counter before moving it.
         let engine_backend = fan_backend.clone() as Arc<dyn FanBackend>;
@@ -291,6 +298,10 @@ impl TestDaemon {
         let engine_handle = tokio::spawn(async move {
             engine.run(engine_shutdown).await;
         });
+
+        let watcher_assignments_rx = assignments_rx.clone();
+        let watcher_power_rx = power_rx.clone();
+        let watcher_power_mode_rx = power_mode_rx.clone();
 
         let connection = tux_daemon::dbus::serve_on_bus(tux_daemon::dbus::DbusConfig {
             bus_type: tux_daemon::dbus::BusType::Session,
@@ -315,15 +326,29 @@ impl TestDaemon {
             fan_failure_counter,
             manual_pwms_tx,
             gpu_telemetry: None,
+            power_mode_rx,
+            power_profiles_enabled: true,
         })
         .await
         .expect("failed to start D-Bus service on session bus");
 
+        let power_mode_watcher = Some(tux_daemon::dbus::spawn_power_mode_signal_watcher(
+            connection.clone(),
+            watcher_power_mode_rx,
+            watcher_assignments_rx,
+            watcher_power_rx,
+            tux_daemon::config::PowerProfilesConfig::default(),
+            shutdown_tx.subscribe(),
+        ));
+
         Self {
             connection,
             fan_backend,
+            power_mode_tx,
+            power_tx,
             shutdown_tx,
             engine_handle: Some(engine_handle),
+            power_mode_watcher,
         }
     }
 
@@ -331,6 +356,13 @@ impl TestDaemon {
     #[allow(dead_code)]
     pub async fn stop(mut self) {
         let _ = self.shutdown_tx.send(());
+        if let Some(mut handle) = self.power_mode_watcher.take()
+            && tokio::time::timeout(tokio::time::Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
+        }
         if let Some(handle) = self.engine_handle.take() {
             let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), handle).await;
         }
@@ -341,6 +373,9 @@ impl Drop for TestDaemon {
     fn drop(&mut self) {
         // Best-effort shutdown signal if stop() was never called (e.g., test panic).
         let _ = self.shutdown_tx.send(());
+        if let Some(handle) = self.power_mode_watcher.take() {
+            handle.abort();
+        }
         if let Some(handle) = self.engine_handle.take() {
             handle.abort();
         }

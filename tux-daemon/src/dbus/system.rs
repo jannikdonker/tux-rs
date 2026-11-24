@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::watch;
 use zbus::interface;
 
-use crate::config::ProfileAssignments;
+use crate::config::{PowerProfilesConfig, ProfileAssignments};
 use crate::cpu::sampler::CpuSampler;
+use crate::power_mode::PowerModeState;
 use crate::power_monitor::PowerState;
 use crate::profile_store::ProfileStore;
 use tux_core::dbus_types::{
@@ -21,6 +22,8 @@ use crate::cpu::governor::CpuGovernor;
 pub struct SystemInterface {
     power_rx: watch::Receiver<PowerState>,
     assignments_rx: watch::Receiver<ProfileAssignments>,
+    power_mode_rx: watch::Receiver<PowerModeState>,
+    slots: PowerProfilesConfig,
     store: Arc<RwLock<ProfileStore>>,
     cpu_sampler: Mutex<CpuSampler>,
     energy_sampler: Mutex<EnergySampler>,
@@ -37,9 +40,12 @@ impl SystemInterface {
             Path::new("/sys/class/powercap"),
             Path::new("/sys/class/hwmon"),
         );
+        let (_, power_mode_rx) = watch::channel(PowerModeState::new());
         Self {
             power_rx,
             assignments_rx,
+            power_mode_rx,
+            slots: PowerProfilesConfig::default(),
             store,
             cpu_sampler: Mutex::new(CpuSampler::system()),
             energy_sampler: Mutex::new(EnergySampler::new(source)),
@@ -50,6 +56,17 @@ impl SystemInterface {
     /// Use `gpus` (e.g. [`crate::gpu::GpuTelemetry::discover`]) for `GetGpuInfo`.
     pub fn with_gpu_telemetry(mut self, gpus: Arc<crate::gpu::GpuTelemetry>) -> Self {
         self.gpus = gpus;
+        self
+    }
+
+    /// Attach the desktop power-mode watch channel and slot mapping.
+    pub fn with_power_mode(
+        mut self,
+        power_mode_rx: watch::Receiver<PowerModeState>,
+        slots: PowerProfilesConfig,
+    ) -> Self {
+        self.power_mode_rx = power_mode_rx;
+        self.slots = slots;
         self
     }
 }
@@ -138,22 +155,23 @@ impl SystemInterface {
         toml::to_string(&limits).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
     }
 
-    /// Get the active profile name for the current power state.
+    /// Get the effective active profile name for the current power state,
+    /// respecting any desktop power-mode hold or manual override.
     fn get_active_profile_name(&self) -> zbus::fdo::Result<String> {
         let assignments = self.assignments_rx.borrow().clone();
         let power = *self.power_rx.borrow();
-        let profile_id = match power {
-            PowerState::Ac => &assignments.ac_profile,
-            PowerState::Battery => &assignments.battery_profile,
-        };
+        let power_mode = self.power_mode_rx.borrow().clone();
+        let profile_id = power_mode
+            .effective_profile(&assignments, power, &self.slots)
+            .to_string();
         // Look up the profile name from the store.
         let store = self
             .store
             .read()
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        match store.get(profile_id) {
+        match store.get(&profile_id) {
             Some(p) => Ok(p.name.clone()),
-            None => Ok(profile_id.clone()),
+            None => Ok(profile_id),
         }
     }
 
@@ -953,5 +971,39 @@ mod tests {
 
         let info = read_battery_info(tmp.path());
         assert_eq!(info.cycle_count, 36);
+    }
+
+    #[test]
+    fn get_active_profile_name_respects_manual_override_and_hold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (iface, _atx) = make_test_iface_with_store(tmp.path());
+        let (pm_tx, pm_rx) = watch::channel(PowerModeState::new());
+        let iface = iface.with_power_mode(pm_rx, PowerProfilesConfig::default());
+
+        assert_eq!(iface.get_active_profile_name().unwrap(), "Office");
+
+        pm_tx.send_modify(|pm| {
+            pm.set_override(crate::power_mode::PowerProfileSlot::PowerSaver);
+        });
+        assert_eq!(iface.get_active_profile_name().unwrap(), "Max Energy Save");
+
+        pm_tx.send_modify(|pm| {
+            pm.hold(
+                crate::power_mode::PowerProfileSlot::Balanced,
+                "",
+                "test",
+                ":1.1",
+            )
+            .expect_err("balanced cannot be held");
+            pm.hold(
+                crate::power_mode::PowerProfileSlot::Performance,
+                "game",
+                "game-launcher",
+                ":1.2",
+            )
+            .unwrap();
+        });
+        // power-saver was only manual override, so performance hold (__gaming__ / "High Performance") wins.
+        assert_eq!(iface.get_active_profile_name().unwrap(), "High Performance");
     }
 }
