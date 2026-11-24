@@ -23,6 +23,15 @@ in
       description = "The tux-tui package to use.";
     };
 
+    powerProfiles.enable = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Whether tux-daemon serves org.freedesktop.UPower.PowerProfiles (and
+        net.hadess.PowerProfiles). Conflicts with power-profiles-daemon.
+      '';
+    };
+
     kernelModules = {
       enable = mkOption {
         type = types.bool;
@@ -40,6 +49,13 @@ in
   };
 
   config = mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !cfg.powerProfiles.enable || !(config.services.power-profiles-daemon.enable or false);
+        message = "services.tux-daemon.powerProfiles.enable conflicts with services.power-profiles-daemon.enable; disable power-profiles-daemon or set services.tux-daemon.powerProfiles.enable = false.";
+      }
+    ];
+
     environment.systemPackages = [ cfg.package cfg.tui.package ];
 
     services.dbus.packages = [ cfg.package ];
@@ -58,6 +74,8 @@ in
       description = "TUXEDO Hardware Daemon";
       after = [ "dbus.service" ];
       requires = [ "dbus.service" ];
+      conflicts = lib.mkIf cfg.powerProfiles.enable [ "power-profiles-daemon.service" ];
+      before = lib.mkIf cfg.powerProfiles.enable [ "power-profiles-daemon.service" ];
       wantedBy = [ "multi-user.target" ];
 
       serviceConfig = {

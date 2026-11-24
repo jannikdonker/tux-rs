@@ -2,6 +2,8 @@
 Description=TUXEDO Hardware Daemon
 After=dbus.service
 Requires=dbus.service
+Conflicts=power-profiles-daemon.service
+Before=power-profiles-daemon.service
 
 [Service]
 Type=simple

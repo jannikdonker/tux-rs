@@ -29,6 +29,7 @@ rustPlatform.buildRustPackage {
 
   postInstall = ''
     install -Dm444 dist/com.tuxedocomputers.tccd.conf \
+      dist/tux-daemon-power-profiles.conf \
       -t $out/share/dbus-1/system.d/
   '';
 

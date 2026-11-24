@@ -1,5 +1,8 @@
 # Dinit service file for tux-daemon
 # Install to /etc/dinit.d/tux-daemon
+# Also install dist/com.tuxedocomputers.tccd.conf and
+# dist/tux-daemon-power-profiles.conf into /etc/dbus-1/system.d/, and disable
+# power-profiles-daemon unless [power_profiles] enabled = false in config.toml.
 
 type            = process
 command         = /usr/bin/tux-daemon

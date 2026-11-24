@@ -343,3 +343,67 @@ fn no_systemd_feature_compiles_without_sd_notify() {
     // the systemd feature proves that no ungated sd-notify usage exists
     // in the test binary's dependency graph.
 }
+
+// ---------------------------------------------------------------------------
+// Power profiles packaging (D-Bus policy, systemd conflicts, NixOS)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn systemd_service_conflicts_with_power_profiles_daemon() {
+    let path = workspace_root().join("dist/tux-daemon.service");
+    let content = fs::read_to_string(&path).unwrap();
+    let unit = parse_systemd_unit(&content);
+
+    assert_eq!(
+        unit["Unit"].get("Conflicts").map(String::as_str),
+        Some("power-profiles-daemon.service"),
+        "systemd unit should declare Conflicts=power-profiles-daemon.service"
+    );
+    assert_eq!(
+        unit["Unit"].get("Before").map(String::as_str),
+        Some("power-profiles-daemon.service"),
+        "systemd unit should declare Before=power-profiles-daemon.service"
+    );
+}
+
+#[test]
+fn power_profiles_dbus_policy_exists_and_allows_both_names() {
+    let path = workspace_root().join("dist/tux-daemon-power-profiles.conf");
+    assert!(
+        path.exists(),
+        "dist/tux-daemon-power-profiles.conf must exist"
+    );
+    let content = fs::read_to_string(&path).unwrap();
+    for bus_name in [
+        "org.freedesktop.UPower.PowerProfiles",
+        "net.hadess.PowerProfiles",
+    ] {
+        assert!(
+            content.contains(&format!("own=\"{bus_name}\"")),
+            "D-Bus policy should allow root to own {bus_name}"
+        );
+        assert!(
+            content.contains(&format!("send_destination=\"{bus_name}\"")),
+            "D-Bus policy should allow clients to send to {bus_name}"
+        );
+    }
+}
+
+#[test]
+fn nix_packaging_installs_policy_and_asserts_against_ppd() {
+    let pkg = fs::read_to_string(workspace_root().join("nix/tux-daemon.nix")).unwrap();
+    assert!(
+        pkg.contains("tux-daemon-power-profiles.conf"),
+        "nix/tux-daemon.nix should install tux-daemon-power-profiles.conf"
+    );
+
+    let nixos = fs::read_to_string(workspace_root().join("nix/nixos.nix")).unwrap();
+    assert!(
+        nixos.contains("services.power-profiles-daemon.enable"),
+        "nix/nixos.nix should assert against services.power-profiles-daemon.enable"
+    );
+    assert!(
+        nixos.contains("power-profiles-daemon.service"),
+        "nix/nixos.nix should configure systemd conflict/ordering with power-profiles-daemon.service"
+    );
+}

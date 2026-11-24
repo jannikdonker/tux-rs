@@ -83,6 +83,15 @@ tccd-restore:
     sudo systemctl unmask --runtime tccd
     sudo systemctl start tccd
 
+# Mask power-profiles-daemon so D-Bus activation cannot start it over tux-daemon
+ppd-mask:
+    sudo systemctl stop power-profiles-daemon.service 2>/dev/null || true
+    sudo systemctl mask power-profiles-daemon.service
+
+# Unmask power-profiles-daemon (when disabling tux-daemon's [power_profiles] integration)
+ppd-restore:
+    sudo systemctl unmask power-profiles-daemon.service
+
 # Run the TUI (e.g. just tui --tab profiles, just tui --help)
 tui *ARGS:
     cargo run -p tux-tui -- {{ARGS}}
@@ -115,11 +124,14 @@ deploy-daemon:
     just _install-systemd-unit
     sudo systemctl enable --now tux-daemon
     just _warn-if-tccd-enabled
+    just _warn-if-ppd-unmasked
 
-# Install binary + systemd unit (idempotent)
+# Install binary, D-Bus policies, and systemd unit (idempotent)
 _install-systemd-unit:
     sudo install -Dm755 target/release/tux-daemon /usr/bin/tux-daemon
     sudo install -Dm644 dist/tux-daemon.service /etc/systemd/system/tux-daemon.service
+    sudo install -Dm644 dist/com.tuxedocomputers.tccd.conf /etc/dbus-1/system.d/com.tuxedocomputers.tccd.conf
+    sudo install -Dm644 dist/tux-daemon-power-profiles.conf /etc/dbus-1/system.d/tux-daemon-power-profiles.conf
     sudo systemctl daemon-reload
 
 # tccd and tux-daemon both claim com.tuxedocomputers.tccd and drive the same hardware
@@ -130,6 +142,16 @@ _warn-if-tccd-enabled:
         echo "         To switch for good: sudo systemctl unmask --runtime tccd; sudo systemctl disable --now tccd tccd-sleep"; \
     fi
 
+# power-profiles-daemon is D-Bus-activated even when disabled; masking avoids EPP conflicts
+_warn-if-ppd-unmasked:
+    @if systemctl cat power-profiles-daemon.service >/dev/null 2>&1; then \
+        state=$(systemctl is-enabled power-profiles-daemon.service 2>/dev/null || true); \
+        if [ "$state" != "masked" ] && [ "$state" != "masked-runtime" ]; then \
+            echo "WARNING: power-profiles-daemon is installed (state=$state) and D-Bus activation can override tux-daemon."; \
+            echo "         Run 'just ppd-mask' (or set [power_profiles] enabled = false in /etc/tux-daemon/config.toml)."; \
+        fi; \
+    fi
+
 # Rebuild/reinstall daemon and print systemd status + recent journal logs
 deploy-daemon-debug:
     cargo build --release -p tux-daemon
@@ -138,6 +160,7 @@ deploy-daemon-debug:
     just _install-systemd-unit
     sudo systemctl enable --now tux-daemon
     just _warn-if-tccd-enabled
+    just _warn-if-ppd-unmasked
     sudo systemctl --no-pager --full status tux-daemon || true
     sudo journalctl -u tux-daemon -n 120 --no-pager -o short-iso
 

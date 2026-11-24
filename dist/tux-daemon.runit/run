@@ -1,5 +1,8 @@
 #!/bin/sh
 # Runit service script for tux-daemon.
+# Install dist/com.tuxedocomputers.tccd.conf and
+# dist/tux-daemon-power-profiles.conf into /etc/dbus-1/system.d/, and ensure
+# power-profiles-daemon is disabled unless [power_profiles] enabled = false.
 
 # Wait briefly for the system bus socket to appear to reduce early-boot races.
 tries=0
