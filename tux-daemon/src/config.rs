@@ -17,7 +17,35 @@ pub struct DaemonConfig {
     pub fan: FanConfig,
     pub daemon: DaemonSection,
     pub profiles: ProfileAssignments,
+    pub power_profiles: PowerProfilesConfig,
     pub charging: Option<tux_core::profile::ChargingSettings>,
+}
+
+/// Configuration for the power-profiles-daemon compatible D-Bus interface
+/// and slot-to-profile mapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PowerProfilesConfig {
+    /// Whether tux-daemon exposes `org.freedesktop.UPower.PowerProfiles`
+    /// (and legacy `net.hadess.PowerProfiles`).
+    pub enabled: bool,
+    /// Tux profile ID mapped to the `power-saver` slot.
+    pub power_saver: String,
+    /// Tux profile ID mapped to the `balanced` slot.
+    pub balanced: String,
+    /// Tux profile ID mapped to the `performance` slot.
+    pub performance: String,
+}
+
+impl Default for PowerProfilesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            power_saver: "__max_energy_save__".to_string(),
+            balanced: "__office__".to_string(),
+            performance: "__high_performance__".to_string(),
+        }
+    }
 }
 
 /// Profile assignment for AC/battery auto-switching.
@@ -189,6 +217,7 @@ log_level = "warn"
         );
         assert_eq!(original.fan.curve.len(), deserialized.fan.curve.len());
         assert_eq!(original.daemon.log_level, deserialized.daemon.log_level);
+        assert_eq!(original.power_profiles, deserialized.power_profiles);
     }
 
     #[test]
@@ -214,5 +243,73 @@ log_level = "warn"
         let config = DaemonConfig::default();
         assert_eq!(config.profiles.ac_profile, "__office__");
         assert_eq!(config.profiles.battery_profile, "__quiet__");
+    }
+
+    #[test]
+    fn power_profiles_defaults() {
+        let config = DaemonConfig::default();
+        assert!(config.power_profiles.enabled);
+        assert_eq!(config.power_profiles.power_saver, "__max_energy_save__");
+        assert_eq!(config.power_profiles.balanced, "__office__");
+        assert_eq!(config.power_profiles.performance, "__high_performance__");
+    }
+
+    #[test]
+    fn old_config_without_power_profiles_parses() {
+        let toml = r#"
+[fan]
+mode = "CustomCurve"
+min_speed_percent = 25
+active_poll_ms = 2000
+idle_poll_ms = 10000
+hysteresis_degrees = 3
+
+[[fan.curve]]
+temp = 50
+speed = 30
+
+[daemon]
+log_level = "info"
+idle_timeout_s = 30
+profile_keyboard_control = true
+
+[profiles]
+ac_profile = "office-copy"
+battery_profile = "max-energy-save-copy"
+"#;
+        let config = DaemonConfig::from_toml(toml).unwrap();
+        assert_eq!(config.profiles.ac_profile, "office-copy");
+        assert_eq!(config.profiles.battery_profile, "max-energy-save-copy");
+        assert_eq!(config.power_profiles, PowerProfilesConfig::default());
+    }
+
+    #[test]
+    fn power_profiles_partial_toml_uses_defaults() {
+        let toml = r#"
+[power_profiles]
+enabled = false
+balanced = "my-balanced"
+"#;
+        let config = DaemonConfig::from_toml(toml).unwrap();
+        assert!(!config.power_profiles.enabled);
+        assert_eq!(config.power_profiles.power_saver, "__max_energy_save__");
+        assert_eq!(config.power_profiles.balanced, "my-balanced");
+        assert_eq!(config.power_profiles.performance, "__high_performance__");
+    }
+
+    #[test]
+    fn power_profiles_toml_roundtrip() {
+        let original = DaemonConfig {
+            power_profiles: PowerProfilesConfig {
+                enabled: false,
+                power_saver: "max-energy-save-copy".to_string(),
+                balanced: "balanced-copy".to_string(),
+                performance: "office-copy".to_string(),
+            },
+            ..DaemonConfig::default()
+        };
+        let serialized = toml::to_string_pretty(&original).unwrap();
+        let deserialized = DaemonConfig::from_toml(&serialized).unwrap();
+        assert_eq!(original.power_profiles, deserialized.power_profiles);
     }
 }
