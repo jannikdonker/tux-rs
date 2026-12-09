@@ -153,6 +153,23 @@ _warn-if-ppd-unmasked:
         fi; \
     fi
 
+# Show how profile TOMLs in SRC differ from the installed ones
+profiles-diff SRC='tmp/profiles':
+    @for f in {{SRC}}/*.toml; do \
+        echo "== $(basename "$f")"; \
+        diff -u "/etc/tux-daemon/profiles/$(basename "$f")" "$f" || true; \
+    done
+
+# Back up /etc/tux-daemon/profiles, install profile TOMLs from SRC, restart the daemon
+profiles-install SRC='tmp/profiles':
+    @ls {{SRC}}/*.toml >/dev/null
+    just profiles-diff {{SRC}}
+    backup="/etc/tux-daemon/profiles.bak-$(date +%Y%m%d-%H%M%S)"; \
+        sudo cp -a /etc/tux-daemon/profiles "$backup" && echo "backup: $backup"
+    sudo install -m644 {{SRC}}/*.toml /etc/tux-daemon/profiles/
+    if systemctl is-active --quiet tux-daemon; then sudo systemctl restart tux-daemon; fi
+    @echo "installed; restore with: sudo cp -a <backup>/. /etc/tux-daemon/profiles/"
+
 # Rebuild/reinstall daemon and print systemd status + recent journal logs
 deploy-daemon-debug:
     cargo build --release -p tux-daemon
