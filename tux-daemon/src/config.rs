@@ -109,13 +109,15 @@ impl DaemonConfig {
     pub fn load(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(contents) => match toml::from_str::<DaemonConfig>(&contents) {
-                Ok(config) => {
+                Ok(mut config) => {
                     if let Err(e) = config.fan.validate() {
+                        // Only the fan section is bad: keep profiles, power
+                        // mode mapping etc. instead of discarding everything.
                         tracing::warn!(
-                            "invalid fan config in {}: {e}, using defaults",
+                            "invalid fan config in {}: {e}, using default fan settings",
                             path.display()
                         );
-                        return Self::default();
+                        config.fan = FanConfig::default();
                     }
                     info!("loaded config from {}", path.display());
                     config
@@ -209,6 +211,45 @@ log_level = "warn"
         assert_eq!(config.fan.mode, FanMode::CustomCurve);
         assert_eq!(config.fan.min_speed_percent, 25);
         assert!(!config.fan.curve.is_empty());
+        assert_eq!(config.daemon.log_level, "warn");
+    }
+
+    /// Regression (2026-12-09): a `[fan]` table with only some keys (e.g.
+    /// just `[fan.smoothing]`) must not fail to parse and wipe the config.
+    #[test]
+    fn parse_smoothing_only_fan_section() {
+        let toml = r#"
+[fan.smoothing]
+ramp_down_pct_per_s = 0.5
+
+[profiles]
+ac_profile = "balanced"
+"#;
+        let config = DaemonConfig::from_toml(toml).unwrap();
+        assert_eq!(config.fan.smoothing.ramp_down_pct_per_s, 0.5);
+        assert_eq!(config.fan.smoothing.spin_down_delay_s, 10.0);
+        assert_eq!(config.fan.mode, FanMode::CustomCurve);
+        assert!(!config.fan.curve.is_empty());
+        assert!(config.fan.validate().is_ok());
+    }
+
+    #[test]
+    fn invalid_fan_section_keeps_other_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[fan.smoothing]
+ramp_up_pct_per_s = 0.0
+
+[daemon]
+log_level = "warn"
+"#,
+        )
+        .unwrap();
+        let config = DaemonConfig::load(&path);
+        assert_eq!(config.fan, FanConfig::default());
         assert_eq!(config.daemon.log_level, "warn");
     }
 

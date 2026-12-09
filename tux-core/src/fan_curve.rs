@@ -23,7 +23,11 @@ pub enum FanMode {
 }
 
 /// Configuration for the fan curve engine.
+///
+/// Missing keys take their [`Default`] values, so a partial `[fan]` table
+/// (e.g. only `[fan.smoothing]`) is valid.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FanConfig {
     pub mode: FanMode,
     /// Minimum fan speed in percent (applied after interpolation).

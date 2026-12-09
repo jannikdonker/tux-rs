@@ -12,8 +12,10 @@
 //!    most `ramp_down_pct_per_s`.
 //! 3. The fan only starts slowing down once the target has stayed below the
 //!    current speed for `spin_down_delay_s`, which removes up/down bursts.
-//! 4. A raw temperature at or above `emergency_temp_c` bypasses all of the
-//!    above and raises the fan to the curve value immediately.
+//! 4. A raw temperature that stays at or above `emergency_temp_c` for
+//!    `emergency_hold_s` bypasses all of the above and raises the fan to the
+//!    curve value immediately. The hold keeps one-second package spikes (which
+//!    routinely pass 90 °C on Arrow Lake under burst load) from triggering it.
 //!
 //! The model is pure (no I/O, no clock): the caller passes the elapsed time.
 
@@ -45,6 +47,9 @@ pub struct FanSmoothing {
     pub spin_down_delay_s: f32,
     /// Raw temperature (°C) at which smoothing is bypassed for safety.
     pub emergency_temp_c: u8,
+    /// Seconds the raw temperature must stay at or above `emergency_temp_c`
+    /// before the bypass engages.
+    pub emergency_hold_s: f32,
 }
 
 impl Default for FanSmoothing {
@@ -57,6 +62,7 @@ impl Default for FanSmoothing {
             ramp_down_pct_per_s: 1.0,
             spin_down_delay_s: 10.0,
             emergency_temp_c: 90,
+            emergency_hold_s: 3.0,
         }
     }
 }
@@ -84,6 +90,9 @@ impl FanSmoothing {
         if !(50..=105).contains(&self.emergency_temp_c) {
             return Err("smoothing.emergency_temp_c must be 50–105");
         }
+        if !in_range(self.emergency_hold_s, 0.0, 30.0) {
+            return Err("smoothing.emergency_hold_s must be 0–30");
+        }
         Ok(())
     }
 }
@@ -91,12 +100,20 @@ impl FanSmoothing {
 /// Stateful fan speed controller. See the module docs.
 #[derive(Debug, Clone, Default)]
 pub struct FanSmoother {
-    /// Filtered temperature in °C; `None` before the first sample.
-    filtered_temp: Option<f32>,
-    /// Current output speed in percent; `None` before the first sample.
-    output: Option<f32>,
+    /// `None` before the first sample.
+    state: Option<State>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct State {
+    /// Filtered temperature in °C.
+    filtered_temp: f32,
+    /// Current output speed in percent.
+    output: f32,
     /// How long (s) the target has continuously been below the output.
     below_for_s: f32,
+    /// How long (s) the raw temperature has been at or above the emergency threshold.
+    hot_for_s: f32,
 }
 
 impl FanSmoother {
@@ -106,17 +123,17 @@ impl FanSmoother {
 
     /// Forget all state; the next [`step`](Self::step) starts from scratch.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        self.state = None;
     }
 
     /// Current output speed in percent, if a sample was processed.
     pub fn output_percent(&self) -> Option<u8> {
-        self.output.map(to_percent)
+        self.state.map(|s| to_percent(s.output))
     }
 
     /// Filtered temperature in °C, if a sample was processed.
     pub fn filtered_temp(&self) -> Option<f32> {
-        self.filtered_temp
+        self.state.map(|s| s.filtered_temp)
     }
 
     /// Feed one temperature sample taken `dt_s` seconds after the previous
@@ -126,12 +143,17 @@ impl FanSmoother {
         let raw = raw_temp as f32;
         let target_at = |t: f32| config.speed_for_temp(t.round().clamp(0.0, 255.0) as u8) as f32;
 
-        let (Some(filtered), Some(output)) = (self.filtered_temp, self.output) else {
-            return self.restart(raw, target_at(raw));
+        let Some(mut st) = self.state.filter(|_| tuning.enabled) else {
+            // First sample, or smoothing disabled: follow the curve directly.
+            let target = target_at(raw);
+            self.state = Some(State {
+                filtered_temp: raw,
+                output: target,
+                below_for_s: 0.0,
+                hot_for_s: 0.0,
+            });
+            return to_percent(target);
         };
-        if !tuning.enabled {
-            return self.restart(raw, target_at(raw));
-        }
 
         let dt = if dt_s.is_finite() {
             dt_s.clamp(0.0, MAX_STEP_S)
@@ -139,15 +161,7 @@ impl FanSmoother {
             0.0
         };
 
-        if raw_temp >= tuning.emergency_temp_c {
-            // Safety first: react to the real temperature right now, never slow down.
-            self.filtered_temp = Some(raw);
-            self.output = Some(output.max(target_at(raw)));
-            self.below_for_s = 0.0;
-            return to_percent(self.output.unwrap_or(output));
-        }
-
-        let tau = if raw > filtered {
+        let tau = if raw > st.filtered_temp {
             tuning.temp_rise_tau_s
         } else {
             tuning.temp_fall_tau_s
@@ -157,33 +171,42 @@ impl FanSmoother {
         } else {
             1.0 - (-dt / tau).exp()
         };
-        let filtered = filtered + alpha * (raw - filtered);
-        self.filtered_temp = Some(filtered);
+        st.filtered_temp += alpha * (raw - st.filtered_temp);
 
-        let target = target_at(filtered);
-        let output = if target > output {
-            self.below_for_s = 0.0;
-            (output + tuning.ramp_up_pct_per_s * dt).min(target)
-        } else if target < output {
-            self.below_for_s += dt;
-            if self.below_for_s >= tuning.spin_down_delay_s {
-                (output - tuning.ramp_down_pct_per_s * dt).max(target)
-            } else {
-                output
-            }
+        st.hot_for_s = if raw_temp >= tuning.emergency_temp_c {
+            st.hot_for_s + dt
         } else {
-            self.below_for_s = 0.0;
-            output
+            0.0
         };
-        self.output = Some(output);
-        to_percent(output)
-    }
 
-    fn restart(&mut self, raw: f32, target: f32) -> u8 {
-        self.filtered_temp = Some(raw);
-        self.output = Some(target);
-        self.below_for_s = 0.0;
-        to_percent(target)
+        if raw_temp >= tuning.emergency_temp_c && st.hot_for_s >= tuning.emergency_hold_s {
+            // Sustained real heat: follow the raw temperature now, never slow down.
+            st.output = st.output.max(target_at(raw));
+            st.below_for_s = 0.0;
+        } else {
+            let target = target_at(st.filtered_temp);
+            if target > st.output {
+                st.below_for_s = 0.0;
+                st.output = (st.output + tuning.ramp_up_pct_per_s * dt).min(target);
+            } else if target < st.output {
+                st.below_for_s += dt;
+                // Only the part of this step past the delay counts as ramp time.
+                let ramp_s = (st.below_for_s - tuning.spin_down_delay_s).clamp(0.0, dt);
+                st.output = (st.output - tuning.ramp_down_pct_per_s * ramp_s).max(target);
+            } else {
+                // On target: restart the delay. Keeping it running makes the
+                // fan hunt (dip and recover) under steady bursty load.
+                st.below_for_s = 0.0;
+            }
+        }
+
+        // A lowered max (e.g. edited at runtime) applies at once, not after
+        // the spin-down delay. Min wins over max, as in `speed_for_temp`.
+        let cap = config.max_speed_percent.max(config.min_speed_percent) as f32;
+        st.output = st.output.min(cap);
+
+        self.state = Some(st);
+        to_percent(st.output)
     }
 }
 
@@ -259,14 +282,6 @@ mod tests {
     }
 
     #[test]
-    fn raw_curve_would_have_surged() {
-        // Documents the old behaviour the smoother replaces.
-        let cfg = balanced();
-        assert_eq!(cfg.speed_for_temp(85), 60);
-        assert_eq!(cfg.speed_for_temp(45), 15);
-    }
-
-    #[test]
     fn sustained_load_reaches_target_at_ramp_rate() {
         let cfg = balanced();
         let mut s = FanSmoother::new();
@@ -305,8 +320,12 @@ mod tests {
         assert_eq!(s.output_percent(), Some(60));
 
         let out = run(&mut s, &cfg, [45; 120]);
-        // Delay: unchanged for the first 9 s.
-        assert!(out[..9].iter().all(|&p| p == 60), "{out:?}");
+        // Delay: unchanged for the first 10 s.
+        assert!(out[..10].iter().all(|&p| p == 60), "{out:?}");
+        assert!(
+            out[10] < 60,
+            "starts slowing right after the delay: {out:?}"
+        );
         // Then at most 1 %/s.
         for w in out.windows(2) {
             assert!(w[0] as i16 - w[1] as i16 <= 1, "fell too fast: {out:?}");
@@ -332,12 +351,40 @@ mod tests {
     }
 
     #[test]
-    fn emergency_temperature_bypasses_smoothing() {
+    fn sustained_emergency_temperature_bypasses_smoothing() {
         let cfg = balanced();
         let mut s = FanSmoother::new();
         run(&mut s, &cfg, [45; 5]);
-        assert_eq!(s.step(&cfg, 95, DT), 80, "instant jump at ≥ 90 °C");
-        assert_eq!(s.filtered_temp(), Some(95.0));
+        let out = run(&mut s, &cfg, [95; 3]);
+        assert_eq!(out[2], 80, "jump after 3 s at ≥ 90 °C: {out:?}");
+    }
+
+    /// Review finding (2026-12-09): a single 1 s package spike past 90 °C
+    /// must not trigger the bypass and cause a minute-long surge.
+    #[test]
+    fn one_second_spike_past_emergency_does_not_burst() {
+        let cfg = balanced();
+        let mut s = FanSmoother::new();
+        run(&mut s, &cfg, [50; 5]);
+        let out = run(&mut s, &cfg, [95].into_iter().chain([50; 60]));
+        let peak = *out.iter().max().unwrap();
+        assert!(peak <= 25, "1 s spike raised the fan to {peak}%: {out:?}");
+        assert_eq!(*out.last().unwrap(), 15);
+    }
+
+    #[test]
+    fn fan_comes_down_normally_after_emergency() {
+        let cfg = balanced();
+        let mut s = FanSmoother::new();
+        run(&mut s, &cfg, [50; 5]);
+        run(&mut s, &cfg, [95; 5]);
+        assert_eq!(s.output_percent(), Some(80));
+        let out = run(&mut s, &cfg, [50; 120]);
+        assert!(out[..10].iter().all(|&p| p == 80), "holds for the delay");
+        for w in out.windows(2) {
+            assert!(w[0] as i16 - w[1] as i16 <= 1, "fell too fast: {out:?}");
+        }
+        assert_eq!(*out.last().unwrap(), 15);
     }
 
     #[test]
@@ -347,7 +394,7 @@ mod tests {
         cfg.curve = vec![pt(50, 90), pt(100, 40)];
         let mut s = FanSmoother::new();
         run(&mut s, &cfg, [50; 3]);
-        assert_eq!(s.step(&cfg, 95, DT), 90);
+        assert!(run(&mut s, &cfg, [95; 5]).iter().all(|&p| p == 90));
     }
 
     #[test]
@@ -395,6 +442,102 @@ mod tests {
     }
 
     #[test]
+    fn emergency_on_first_sample_uses_curve() {
+        let cfg = balanced();
+        let mut s = FanSmoother::new();
+        assert_eq!(s.step(&cfg, 95, DT), 80);
+    }
+
+    #[test]
+    fn lowered_max_applies_immediately() {
+        let mut cfg = balanced();
+        let mut s = FanSmoother::new();
+        run(&mut s, &cfg, [85; 30]);
+        assert_eq!(s.output_percent(), Some(60));
+        cfg.max_speed_percent = 40;
+        assert_eq!(s.step(&cfg, 85, DT), 40);
+    }
+
+    #[test]
+    fn steady_temperature_holds_steady_output() {
+        let cfg = balanced();
+        let mut s = FanSmoother::new();
+        run(&mut s, &cfg, [45; 3]);
+        // Settle on a temperature whose target is not a whole percent.
+        let out = run(&mut s, &cfg, [63; 120]);
+        let tail = &out[60..];
+        assert!(tail.iter().all(|&p| p == tail[0]), "hunting: {tail:?}");
+    }
+
+    #[test]
+    fn toggling_enabled_restarts_cleanly() {
+        let mut cfg = balanced();
+        let mut s = FanSmoother::new();
+        run(&mut s, &cfg, [85; 30]);
+        cfg.smoothing.enabled = false;
+        assert_eq!(s.step(&cfg, 45, DT), 15, "disabled follows raw");
+        cfg.smoothing.enabled = true;
+        // Re-enabled: smoothing resumes from the current state, no jump up.
+        let out = run(&mut s, &cfg, [45; 5]);
+        assert!(out.iter().all(|&p| p == 15), "{out:?}");
+    }
+
+    /// The daemon's tick length varies (1 s active, 2 s idle, jitter): the
+    /// result must depend on elapsed time, not on the number of ticks.
+    #[test]
+    fn behaviour_is_independent_of_tick_length() {
+        let cfg = balanced();
+        // Temperature as a function of time: idle, 20 s load, idle.
+        let temp_at = |t: f32| if (6.0..26.0).contains(&t) { 85 } else { 45 };
+        let simulate = |dt: f32| {
+            let mut s = FanSmoother::new();
+            let mut t = 0.0;
+            let mut at_even_s = vec![s.step(&cfg, temp_at(0.0), dt)];
+            while t < 60.0 {
+                // Each step reports the temperature of the interval it covers.
+                let p = s.step(&cfg, temp_at(t), dt);
+                t += dt;
+                if (t % 2.0).abs() < 1e-3 {
+                    at_even_s.push(p);
+                }
+            }
+            at_even_s
+        };
+        let fine = simulate(0.5);
+        let coarse = simulate(2.0);
+        assert_eq!(fine.len(), coarse.len());
+        for (i, (c, f)) in coarse.iter().zip(&fine).enumerate() {
+            assert!(
+                (*c as i16 - *f as i16).abs() <= 4,
+                "t={}s: 2 s ticks {c}% vs 0.5 s ticks {f}%",
+                i * 2
+            );
+        }
+    }
+
+    #[test]
+    fn zero_tau_disables_the_filter_but_keeps_ramps() {
+        let mut cfg = balanced();
+        cfg.smoothing.temp_rise_tau_s = 0.0;
+        let mut s = FanSmoother::new();
+        run(&mut s, &cfg, [45; 3]);
+        assert_eq!(s.step(&cfg, 85, DT), 20, "ramp-limited from 15 %");
+        assert_eq!(s.filtered_temp(), Some(85.0));
+    }
+
+    #[test]
+    fn slow_square_wave_stays_within_a_narrow_band() {
+        let cfg = balanced();
+        let mut s = FanSmoother::new();
+        // 10 s load / 10 s idle for 5 minutes.
+        let temps = (0..300).map(|i| if (i / 10) % 2 == 0 { 85 } else { 50 });
+        let out = run(&mut s, &cfg, temps);
+        let tail = &out[60..];
+        let (lo, hi) = (tail.iter().min().unwrap(), tail.iter().max().unwrap());
+        assert!(hi - lo <= 8, "swings {lo}–{hi}%: {tail:?}");
+    }
+
+    #[test]
     fn default_tuning_is_valid_and_agreed() {
         let t = FanSmoothing::default();
         assert!(t.validate().is_ok());
@@ -403,6 +546,7 @@ mod tests {
         assert_eq!(t.ramp_down_pct_per_s, 1.0);
         assert_eq!(t.spin_down_delay_s, 10.0);
         assert_eq!(t.emergency_temp_c, 90);
+        assert_eq!(t.emergency_hold_s, 3.0);
     }
 
     #[test]
@@ -430,6 +574,10 @@ mod tests {
             },
             FanSmoothing {
                 emergency_temp_c: 120,
+                ..Default::default()
+            },
+            FanSmoothing {
+                emergency_hold_s: -1.0,
                 ..Default::default()
             },
         ];

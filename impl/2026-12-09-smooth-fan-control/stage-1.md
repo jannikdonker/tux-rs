@@ -4,6 +4,8 @@
 
 - Defaults: ramp up 5 %/s, ramp down 1 %/s, spin-down delay 10 s,
   emergency bypass at 90 °C raw temperature.
+- Changed after review: the bypass needs ≥ 90 °C sustained for
+  `emergency_hold_s` = 3 s (single-second spikes routinely pass 90 °C).
 - Temperature filter: asymmetric EMA, rise τ = 3 s, fall τ = 6 s.
 - `hysteresis_degrees` stays in `FanConfig` for config/D-Bus compatibility but
   is no longer used by the engine (documented as deprecated). The user left
