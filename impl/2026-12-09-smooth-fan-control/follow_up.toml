@@ -1,0 +1,13 @@
+[[task]]
+description = "Expose the [fan.smoothing] tuning in the TUI fan tab (read-only first, then editable)."
+status = "pending"
+priority = "low"
+context = "Stage 1/2 add FanSmoothing to FanConfig; it is only editable in config.toml for now."
+reasoning = "Keep the feature small; defaults were agreed with the user."
+
+[[task]]
+description = "Show the fan engine's smoothed temperature and target speed in the TUI next to the raw temperature."
+status = "pending"
+priority = "low"
+context = "With smoothing the fan intentionally lags the raw temperature, which may look like a bug in the TUI."
+reasoning = "Would need a new D-Bus field; not required for the fix."

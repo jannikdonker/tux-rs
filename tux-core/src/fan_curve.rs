@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::fan_smoothing::FanSmoothing;
+
 /// A single point on a fan curve: temperature → fan speed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FanCurvePoint {
@@ -26,14 +28,28 @@ pub struct FanConfig {
     pub mode: FanMode,
     /// Minimum fan speed in percent (applied after interpolation).
     pub min_speed_percent: u8,
+    /// Maximum fan speed in percent (applied after interpolation).
+    #[serde(default = "default_max_speed_percent")]
+    pub max_speed_percent: u8,
+    /// Offset in percentage points added to the interpolated curve value.
+    #[serde(default)]
+    pub offset_speed_percent: i8,
     /// Fan curve points (sorted by temperature ascending).
     pub curve: Vec<FanCurvePoint>,
     /// Poll interval in milliseconds when temperature is changing.
     pub active_poll_ms: u64,
     /// Poll interval in milliseconds when temperature is stable.
     pub idle_poll_ms: u64,
-    /// Hysteresis in °C — skip update if temp change is smaller.
+    /// Deprecated and ignored by the fan engine since `smoothing` replaced it.
+    /// Kept so existing config files and D-Bus clients keep working.
     pub hysteresis_degrees: u8,
+    /// Temperature filtering and ramp limits (`[fan.smoothing]`).
+    #[serde(default)]
+    pub smoothing: FanSmoothing,
+}
+
+fn default_max_speed_percent() -> u8 {
+    100
 }
 
 impl Default for FanConfig {
@@ -41,6 +57,8 @@ impl Default for FanConfig {
         Self {
             mode: FanMode::CustomCurve,
             min_speed_percent: 25,
+            max_speed_percent: 100,
+            offset_speed_percent: 0,
             curve: vec![
                 FanCurvePoint { temp: 0, speed: 0 },
                 FanCurvePoint {
@@ -63,6 +81,7 @@ impl Default for FanConfig {
             active_poll_ms: 1000,
             idle_poll_ms: 2000,
             hysteresis_degrees: 10,
+            smoothing: FanSmoothing::default(),
         }
     }
 }
@@ -82,6 +101,13 @@ impl FanConfig {
         if self.min_speed_percent > 100 {
             return Err("min_speed_percent must be 0–100");
         }
+        if self.max_speed_percent > 100 {
+            return Err("max_speed_percent must be 0–100");
+        }
+        if !(-100..=100).contains(&self.offset_speed_percent) {
+            return Err("offset_speed_percent must be -100–100");
+        }
+        self.smoothing.validate()?;
         for p in &self.curve {
             if p.speed > 100 {
                 return Err("curve speed must be 0–100");
@@ -94,6 +120,15 @@ impl FanConfig {
             }
         }
         Ok(())
+    }
+
+    /// Fan speed (percent) the curve asks for at `temp`, after the offset and
+    /// the min/max limits. If min exceeds max, min wins: the floor is the
+    /// safety guarantee.
+    pub fn speed_for_temp(&self, temp: u8) -> u8 {
+        let speed = interpolate(&self.curve, temp) as i16 + self.offset_speed_percent as i16;
+        let max = self.max_speed_percent.min(PERCENT_MAX as u8) as i16;
+        speed.clamp(0, max).max(self.min_speed_percent as i16) as u8
     }
 }
 
@@ -421,5 +456,72 @@ mod tests {
             assert!(speed >= 20, "speed {speed} below EC minimum 20");
             assert!(speed <= 200, "speed {speed} above EC maximum 200");
         }
+    }
+
+    #[test]
+    fn speed_for_temp_applies_offset_and_limits() {
+        let mut cfg = FanConfig {
+            min_speed_percent: 0,
+            curve: default_curve(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.speed_for_temp(50), 30);
+        cfg.offset_speed_percent = 10;
+        assert_eq!(cfg.speed_for_temp(50), 40);
+        cfg.offset_speed_percent = -50;
+        assert_eq!(cfg.speed_for_temp(50), 0, "negative result clamps to 0");
+        cfg.offset_speed_percent = 0;
+        cfg.max_speed_percent = 60;
+        assert_eq!(cfg.speed_for_temp(100), 60);
+        cfg.min_speed_percent = 80;
+        assert_eq!(cfg.speed_for_temp(0), 80, "min wins over max");
+    }
+
+    #[test]
+    fn validate_rejects_bad_max_offset_and_smoothing() {
+        let mut cfg = FanConfig {
+            max_speed_percent: 101,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+        cfg.max_speed_percent = 100;
+        cfg.offset_speed_percent = -101;
+        assert!(cfg.validate().is_err());
+        cfg.offset_speed_percent = 0;
+        cfg.smoothing.ramp_up_pct_per_s = 0.0;
+        assert!(cfg.validate().is_err());
+    }
+
+    /// Regression: config.toml files written before smoothing existed must
+    /// keep loading, with the new keys taking their defaults.
+    #[test]
+    fn old_config_without_new_keys_parses_with_defaults() {
+        let old = r#"
+mode = "CustomCurve"
+min_speed_percent = 25
+active_poll_ms = 1000
+idle_poll_ms = 2000
+hysteresis_degrees = 10
+
+[[curve]]
+temp = 50
+speed = 30
+"#;
+        let cfg: FanConfig = toml::from_str(old).unwrap();
+        assert_eq!(cfg.max_speed_percent, 100);
+        assert_eq!(cfg.offset_speed_percent, 0);
+        assert_eq!(cfg.smoothing, FanSmoothing::default());
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn config_round_trips_through_toml() {
+        let mut cfg = FanConfig::default();
+        cfg.smoothing.ramp_down_pct_per_s = 2.5;
+        cfg.offset_speed_percent = -5;
+        let s = toml::to_string_pretty(&cfg).unwrap();
+        assert!(s.contains("[smoothing]"), "{s}");
+        let back: FanConfig = toml::from_str(&s).unwrap();
+        assert_eq!(back, cfg);
     }
 }

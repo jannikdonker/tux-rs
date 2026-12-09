@@ -7,6 +7,7 @@ pub mod device;
 pub mod device_table;
 pub mod dmi;
 pub mod fan_curve;
+pub mod fan_smoothing;
 pub mod mock;
 pub mod platform;
 pub mod profile;

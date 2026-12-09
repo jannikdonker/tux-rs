@@ -354,7 +354,8 @@ async fn uniwill_live_regression() {
         ],
         active_poll_ms: 500, // poll fast for quicker convergence
         idle_poll_ms: 500,
-        hysteresis_degrees: 0, // no hysteresis — apply every tick
+        hysteresis_degrees: 0,
+        ..FanConfig::default()
     };
     let constant_60_toml = toml::to_string_pretty(&constant_60).unwrap();
     client
