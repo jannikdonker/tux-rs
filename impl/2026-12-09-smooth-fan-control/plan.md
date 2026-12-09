@@ -45,6 +45,11 @@ EC zone generation unaffected.
   regression tests for profile max/offset propagation.
 - Docs: `[fan]` tuning keys in README/docs.
 
+## Stage 4 — Zero-RPM (added 2026-12-09 at user request)
+
+Per-profile `[fan.zero_rpm]` for Balanced and Max Battery: fans off at idle with
+hysteresis, never in the stall range. See `stage-4.md`.
+
 ## Stage 3 — (optional) Gentler curves for the installed profiles
 
 Profiles live in `/etc/tux-daemon/profiles` (root-owned, not in repo).

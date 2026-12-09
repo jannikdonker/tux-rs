@@ -421,10 +421,13 @@ impl FanCurveEngine {
 
         if temp >= IMPLAUSIBLE_TEMP_C {
             state.consecutive_implausible_temps += 1;
+            // A stopped fan (zero-RPM) is never "kept" on a suspicious reading:
+            // with the real temperature unknown, the fan must not stay off.
+            let held_pwm = state.last_pwm.filter(|&p| p > 0);
             let n = state.consecutive_implausible_temps;
             let cpu_load = self.sample_cpu_load_percent().unwrap_or(100.0);
             if cpu_load < IMPLAUSIBLE_TEMP_CPU_LOAD_MIN_PERCENT {
-                if let Some(pwm) = state.last_pwm {
+                if let Some(pwm) = held_pwm {
                     warn!(
                         "implausible temperature {temp}°C with low CPU load {cpu_load:.1}%: keeping previous PWM {pwm}"
                     );
@@ -437,7 +440,7 @@ impl FanCurveEngine {
             }
 
             if n < IMPLAUSIBLE_TEMP_THRESHOLD {
-                if let Some(pwm) = state.last_pwm {
+                if let Some(pwm) = held_pwm {
                     warn!(
                         "implausible temperature {temp}°C observed {n}/{IMPLAUSIBLE_TEMP_THRESHOLD}: keeping previous PWM {pwm}"
                     );
@@ -924,6 +927,36 @@ mod tests {
             "stall range written: {load:?}"
         );
         assert!(*load.last().unwrap() > stall_max, "{load:?}");
+
+        drop(shutdown_tx);
+        handle.await.unwrap();
+    }
+
+    /// Review finding (Stage 4): an implausible reading at low CPU load used
+    /// to "keep the previous PWM", which is 0 while zero-RPM has the fan
+    /// stopped, leaving the fans off with the real temperature unknown.
+    #[tokio::test(start_paused = true)]
+    async fn implausible_temp_while_stopped_starts_the_fan() {
+        let backend = Arc::new(MockFanBackend::new(1));
+        backend.set_temp(40);
+        let config = FanConfig {
+            zero_rpm: Some(tux_core::fan_smoothing::ZeroRpm::default()),
+            ..smooth_config()
+        };
+        let (_config_tx, config_rx) = watch::channel(config);
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let mut engine = engine_with_loads(backend.clone(), config_rx, &[5.0; 200]);
+        let handle = tokio::spawn(async move { engine.run(shutdown_rx).await });
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        let idle = sample_pwm(&backend, &[40; 5]).await;
+        assert!(idle.iter().all(|&p| p == 0), "{idle:?}");
+
+        let stuck = sample_pwm(&backend, &[120; 10]).await;
+        assert!(
+            *stuck.last().unwrap() > 0,
+            "fans stayed off on a stuck sensor: {stuck:?}"
+        );
 
         drop(shutdown_tx);
         handle.await.unwrap();

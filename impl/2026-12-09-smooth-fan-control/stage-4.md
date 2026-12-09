@@ -14,8 +14,15 @@ so PWM 0 stops the fans. `R_UW_FANS_OFF_AVAILABLE` = 1.
 ## Design
 
 - `tux_core::fan_smoothing::ZeroRpm { off_below_c, on_at_c, off_delay_s,
-  min_on_s, start_percent }`, defaults 45 / 50 / 30 / 60 / 20.
-  Validation: `on_at_c > off_below_c`, `start_percent` 1–100, times 0–600 s.
+  min_on_s, min_off_s, start_percent, temp_tau_s }`, defaults
+  45 / 50 / 30 / 60 / 20 / 20 / 15. Validation: `on_at_c > off_below_c`,
+  `on_at_c ≤ 90`, `start_percent` 1–100, times 0–600 s, `temp_tau_s` 0–120.
+- On/off decisions use their own slow EMA (`temp_tau_s` = 15 s), not the 3 s
+  speed filter. With the speed filter a 1 s spike from 40 °C to 85 °C would
+  start a stopped fan for its full 60 s minimum (found while writing tests).
+- Added after review: `min_off_s` and a stop-delay back-off (doubles on a restart
+  within 120 s, up to 300 s), so periodic load keeps the fan at its floor instead
+  of ~50 start/stop cycles an hour.
 - `FanConfig.zero_rpm: Option<ZeroRpm>` and
   `FanProfileSettings.zero_rpm: Option<ZeroRpm>` (serde default `None`,
   omitted when `None`). Profile apply passes it, and `update_fan_settings`
@@ -29,7 +36,12 @@ so PWM 0 stops the fans. `R_UW_FANS_OFF_AVAILABLE` = 1.
     `start_percent` (never cut from a high speed).
   - While on, output ≥ `start_percent` (skips the stall range).
   - First sample: off if raw < `off_below_c`.
-  - `smoothing.enabled = false`: the gate still applies, with the raw temperature.
+  - `smoothing.enabled = false`: the gate still applies (its own EMA), and the
+    emergency start keeps its hold time.
+  - Floor wins over max: while running, output ≥ `start_percent` even if
+    `max_speed_percent` is lower. Zero-RPM wins over `min_speed_percent`.
+  - While stopped the hidden speed is held at ≤ `start_percent`, so a normal
+    start is exactly `start_percent`; an emergency start goes to the curve.
 - Engine: unchanged apart from logging the gate state; PWM 0 is written each tick.
 
 ## Tests

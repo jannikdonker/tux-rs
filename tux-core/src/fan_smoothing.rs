@@ -17,11 +17,22 @@
 //!    curve value immediately. The hold keeps one-second package spikes (which
 //!    routinely pass 90 °C on Arrow Lake under burst load) from triggering it.
 //!
+//! 5. Optionally ([`ZeroRpm`]), the fans stop at idle and restart only under
+//!    sustained warmth, with hysteresis, minimum on/off times and a back-off
+//!    against periodic load. They never run in the stall range below
+//!    `start_percent`.
+//!
 //! The model is pure (no I/O, no clock): the caller passes the elapsed time.
 
 use serde::{Deserialize, Serialize};
 
 use crate::fan_curve::FanConfig;
+
+/// A zero-RPM fan that has to restart within this many seconds of stopping
+/// doubles its stop delay (periodic load); a longer pause resets it.
+const RESTART_BACKOFF_WINDOW_S: f32 = 120.0;
+/// Upper bound for the backed-off zero-RPM stop delay, in seconds.
+const MAX_BACKOFF_OFF_DELAY_S: f32 = 300.0;
 
 /// Largest time step accepted by [`FanSmoother::step`], in seconds.
 ///
@@ -117,6 +128,9 @@ pub struct ZeroRpm {
     pub off_delay_s: f32,
     /// Minimum seconds a started fan keeps running.
     pub min_on_s: f32,
+    /// Minimum seconds a stopped fan stays off (emergency and safety
+    /// fallbacks still start it at once).
+    pub min_off_s: f32,
     /// Speed (%) a starting fan jumps to, and the floor while running, so the
     /// fan never sits in the stall range between off and this speed.
     pub start_percent: u8,
@@ -131,6 +145,7 @@ impl Default for ZeroRpm {
             on_at_c: 50,
             off_delay_s: 30.0,
             min_on_s: 60.0,
+            min_off_s: 20.0,
             start_percent: 20,
             temp_tau_s: 15.0,
         }
@@ -147,8 +162,8 @@ impl ZeroRpm {
         if self.on_at_c > 90 {
             return Err("zero_rpm.on_at_c must be at most 90");
         }
-        if !secs_ok(self.off_delay_s) || !secs_ok(self.min_on_s) {
-            return Err("zero_rpm.off_delay_s and min_on_s must be 0–600");
+        if !secs_ok(self.off_delay_s) || !secs_ok(self.min_on_s) || !secs_ok(self.min_off_s) {
+            return Err("zero_rpm.off_delay_s, min_on_s and min_off_s must be 0–600");
         }
         if !self.temp_tau_s.is_finite() || !(0.0..=120.0).contains(&self.temp_tau_s) {
             return Err("zero_rpm.temp_tau_s must be 0–120");
@@ -191,6 +206,10 @@ struct Gate {
     cool_for_s: f32,
     /// Slow temperature average (°C) for on/off decisions.
     temp: f32,
+    /// How long (s) the fan has been stopped since it last stopped.
+    off_for_s: f32,
+    /// Multiplier on `off_delay_s`, doubled on quick restarts (back-off).
+    off_delay_factor: f32,
 }
 
 impl Gate {
@@ -205,13 +224,33 @@ impl Gate {
             on_for_s: f32::INFINITY,
             cool_for_s: 0.0,
             temp,
+            off_for_s: f32::INFINITY,
+            off_delay_factor: 1.0,
         }
     }
 
     fn start(&mut self) {
+        // Restarting soon after a stop means periodic load: wait longer
+        // before the next stop so the fan doesn't cycle with the load.
+        self.off_delay_factor = if self.off_for_s < RESTART_BACKOFF_WINDOW_S {
+            self.off_delay_factor * 2.0
+        } else {
+            1.0
+        };
         self.on = true;
         self.on_for_s = 0.0;
         self.cool_for_s = 0.0;
+    }
+
+    fn stop(&mut self) {
+        self.on = false;
+        self.cool_for_s = 0.0;
+        self.off_for_s = 0.0;
+    }
+
+    /// Effective stop delay including back-off.
+    fn off_delay_s(&self, z: &ZeroRpm) -> f32 {
+        (z.off_delay_s * self.off_delay_factor).min(MAX_BACKOFF_OFF_DELAY_S.max(z.off_delay_s))
     }
 }
 
@@ -277,14 +316,22 @@ impl FanSmoother {
             prev => {
                 // First sample, or smoothing disabled: follow the curve directly.
                 let gate = prev.map_or_else(|| Gate::initial(config, raw), |p| p.gate);
+                // Keep the emergency hold, so one hot sample can't start a
+                // stopped fan for a full `min_on_s`.
+                let hot_for_s = match prev {
+                    Some(p) if raw_temp >= tuning.emergency_temp_c => p.hot_for_s + dt,
+                    _ => 0.0,
+                };
                 let st = State {
                     filtered_temp: raw,
                     output: target_at(raw),
                     below_for_s: 0.0,
-                    hot_for_s: 0.0,
+                    hot_for_s,
                     gate,
                 };
-                (st, raw_temp >= tuning.emergency_temp_c)
+                let emergency = raw_temp >= tuning.emergency_temp_c
+                    && (prev.is_none() || hot_for_s >= tuning.emergency_hold_s);
+                (st, emergency)
             }
         };
 
@@ -297,11 +344,16 @@ impl FanSmoother {
         let on = Self::apply_zero_rpm(&mut st, config, raw, target, emergency, dt);
 
         self.state = Some(st);
-        if on {
-            to_percent(st.output.min(cap))
-        } else {
-            0
+        if !on {
+            return 0;
         }
+        // With zero-RPM a running fan never drops into the stall range, even
+        // if max is set lower (the floor wins, like min wins over max).
+        let floor = config
+            .zero_rpm
+            .as_ref()
+            .map_or(0.0, |z| z.start_percent as f32);
+        to_percent(st.output.min(cap).max(floor))
     }
 
     /// Filter, emergency and ramp logic. Returns whether the emergency bypass
@@ -365,6 +417,7 @@ impl FanSmoother {
         let g = &mut st.gate;
         let Some(z) = &config.zero_rpm else {
             g.on = true;
+            g.cool_for_s = 0.0;
             g.temp = raw;
             return true;
         };
@@ -374,16 +427,29 @@ impl FanSmoother {
             1.0 - (-dt / z.temp_tau_s).exp()
         };
         g.temp += alpha * (raw - g.temp);
+        if !g.temp.is_finite() {
+            // Defensive: an unvalidated NaN tuning must not freeze decisions.
+            g.temp = raw;
+        }
         let temp = g.temp;
         let start = z.start_percent as f32;
 
         if !g.on {
-            if emergency || temp >= z.on_at_c as f32 {
+            g.off_for_s += dt;
+            if emergency {
+                // `advance` already set the output for the real temperature.
                 g.start();
-                // Jump straight past the stall range.
                 st.output = st.output.max(start);
                 return true;
             }
+            if temp >= z.on_at_c as f32 && g.off_for_s >= z.min_off_s {
+                // Start directly at the start speed, then ramp as usual.
+                g.start();
+                st.output = start;
+                return true;
+            }
+            // Don't let the hidden speed run ahead while stopped.
+            st.output = st.output.min(start);
             return false;
         }
 
@@ -396,9 +462,8 @@ impl FanSmoother {
         // Only stop once the speed has come down to the floor (or to what the
         // curve asks for), never straight from a high speed.
         let settled = st.output <= target.max(start) + 0.5;
-        if !emergency && settled && g.on_for_s >= z.min_on_s && g.cool_for_s >= z.off_delay_s {
-            g.on = false;
-            g.cool_for_s = 0.0;
+        if !emergency && settled && g.on_for_s >= z.min_on_s && g.cool_for_s >= g.off_delay_s(z) {
+            g.stop();
             return false;
         }
         st.output = st.output.max(start);
@@ -814,6 +879,7 @@ mod tests {
         assert_no_stall_range(&out);
         let on_at = out.iter().position(|&p| p > 0).expect("never started");
         assert!(on_at <= 6, "started only after {on_at} s: {out:?}");
+        assert_eq!(out[on_at], 20, "starts at the start speed: {out:?}");
         assert_eq!(*out.last().unwrap(), 58, "follows the curve: {out:?}");
     }
 
@@ -830,19 +896,120 @@ mod tests {
         assert_eq!(on_off_transitions(&out), 2, "{out:?}");
     }
 
+    /// Gaps (s) between consecutive on/off transitions.
+    fn transition_gaps(out: &[u8]) -> Vec<usize> {
+        let at: Vec<usize> = out
+            .windows(2)
+            .enumerate()
+            .filter(|(_, w)| (w[0] == 0) != (w[1] == 0))
+            .map(|(i, _)| i + 1)
+            .collect();
+        at.windows(2).map(|w| w[1] - w[0]).collect()
+    }
+
     #[test]
-    fn zero_rpm_hovering_around_thresholds_does_not_cycle() {
+    fn zero_rpm_slow_swings_across_both_thresholds_cycle_slowly() {
         let cfg = balanced_zero_rpm();
         let mut s = FanSmoother::new();
-        // 44 ↔ 52 °C every 10 s for 10 minutes.
-        let temps = (0..600).map(|i| if (i / 10) % 2 == 0 { 44 } else { 52 });
+        // 40 ↔ 55 °C with 60 s halves for 20 minutes: really crosses both.
+        let temps = (0..1200).map(|i| if (i / 60) % 2 == 0 { 40 } else { 55 });
         let out = run(&mut s, &cfg, temps);
         assert_no_stall_range(&out);
+        assert!(out.iter().any(|&p| p > 0), "never started");
+        let gaps = transition_gaps(&out);
         assert!(
-            on_off_transitions(&out) <= 2,
-            "fan cycled {} times",
-            on_off_transitions(&out)
+            gaps.iter().all(|&g| g >= 30),
+            "on/off changes too close together: {gaps:?}"
         );
+    }
+
+    /// Review finding (Stage 4): 8 s bursts every 70 s made the fan stop and
+    /// restart ~50 times an hour. The stop delay now backs off, so periodic
+    /// load keeps the fan running at its floor.
+    #[test]
+    fn zero_rpm_periodic_bursts_do_not_cycle() {
+        let cfg = balanced_zero_rpm();
+        let mut s = FanSmoother::new();
+        let temps = (0..3600).map(|i| if i % 70 < 8 { 85 } else { 40 });
+        let out = run(&mut s, &cfg, temps);
+        assert_no_stall_range(&out);
+        let n = on_off_transitions(&out);
+        assert!(n <= 6, "{n} on/off changes in an hour");
+        let gaps = transition_gaps(&out);
+        assert!(gaps.iter().all(|&g| g >= 20), "gaps {gaps:?}");
+    }
+
+    #[test]
+    fn zero_rpm_backoff_resets_after_a_long_pause() {
+        let cfg = balanced_zero_rpm();
+        let mut s = FanSmoother::new();
+        run(&mut s, &cfg, [40; 10]);
+        // Burst, stop, quick restart: back-off doubles the stop delay.
+        let mut temps = vec![85; 10];
+        temps.extend([40; 200]);
+        temps.extend([85; 10]);
+        temps.extend([40; 400]);
+        run(&mut s, &cfg, temps);
+        assert!(s.is_stopped());
+        // After a long pause the next stop uses the normal delay again.
+        run(&mut s, &cfg, [40; 300]);
+        let out = run(&mut s, &cfg, [85; 10].into_iter().chain([40; 200]));
+        let on_at = out.iter().position(|&p| p > 0).unwrap();
+        let off_at = on_at + out[on_at..].iter().position(|&p| p == 0).unwrap();
+        assert!(
+            off_at - on_at <= 90,
+            "back-off not reset: ran {} s",
+            off_at - on_at
+        );
+    }
+
+    #[test]
+    fn zero_rpm_max_below_start_never_writes_stall_range() {
+        let mut cfg = balanced_zero_rpm();
+        cfg.max_speed_percent = 15;
+        let mut s = FanSmoother::new();
+        let out = run(&mut s, &cfg, [60; 30]);
+        assert_no_stall_range(&out);
+        assert!(out.iter().all(|&p| p == 20), "{out:?}");
+    }
+
+    /// The fan stops only once its speed is back at the floor, never from a
+    /// high speed, even if it ramps down very slowly.
+    #[test]
+    fn zero_rpm_stops_only_after_ramping_down() {
+        let mut cfg = balanced_zero_rpm();
+        cfg.smoothing.ramp_down_pct_per_s = 0.2;
+        let mut s = FanSmoother::new();
+        run(&mut s, &cfg, [85; 60]);
+        let out = run(&mut s, &cfg, [40; 600]);
+        let off_at = out.iter().position(|&p| p == 0).expect("never stopped");
+        assert!(
+            off_at > 0 && out[off_at - 1] <= 21,
+            "stopped from {}%",
+            out[off_at - 1]
+        );
+    }
+
+    #[test]
+    fn zero_rpm_nan_tau_does_not_freeze_the_gate() {
+        let mut cfg = balanced_zero_rpm();
+        cfg.zero_rpm.as_mut().unwrap().temp_tau_s = f32::NAN;
+        let mut s = FanSmoother::new();
+        run(&mut s, &cfg, [40; 5]);
+        assert!(
+            run(&mut s, &cfg, [60; 5]).iter().any(|&p| p > 0),
+            "never starts"
+        );
+    }
+
+    #[test]
+    fn zero_rpm_smoothing_disabled_single_hot_sample_does_not_start() {
+        let mut cfg = balanced_zero_rpm();
+        cfg.smoothing.enabled = false;
+        let mut s = FanSmoother::new();
+        run(&mut s, &cfg, [40; 10]);
+        let out = run(&mut s, &cfg, [92].into_iter().chain([40; 10]));
+        assert!(out.iter().all(|&p| p == 0), "{out:?}");
     }
 
     #[test]

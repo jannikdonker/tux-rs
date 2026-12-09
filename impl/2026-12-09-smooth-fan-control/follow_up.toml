@@ -53,3 +53,17 @@ status = "pending"
 priority = "low"
 context = "Stage 2 review (Opus), fan_engine.rs select! changed() branch."
 reasoning = "Out of scope; D-Bus keeps the sender alive in production."
+
+[[task]]
+description = "Zero-RPM cold start: on daemon start/mode switch below off_below_c the fan stops on the first sample. Consider starting 'on' so the first stop also waits off_delay_s."
+status = "pending"
+priority = "low"
+context = "Stage 4 review (Opus nit). Conforms to stage-4.md; costs ~30 s of fan at startup if changed."
+reasoning = "Behaviour is safe; only affects the first seconds after start."
+
+[[task]]
+description = "Warn once when a profile enables zero_rpm on a backend not known to stop fans at PWM 0 (Uniwill universal-path boards)."
+status = "pending"
+priority = "low"
+context = "Stage 4 review (Opus nit). tuxedo-drivers maps 0 to 1 on universal-path boards; X5AR45xS is legacy-path and fine."
+reasoning = "Needs a backend capability flag; not needed on this machine."

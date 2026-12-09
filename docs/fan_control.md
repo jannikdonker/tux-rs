@@ -55,6 +55,7 @@ off_below_c = 45      # stop after the temperature stayed below this…
 off_delay_s = 30.0    # …for this long (s)
 on_at_c = 50          # start again at this temperature (must be > off_below_c)
 min_on_s = 60.0       # a started fan runs at least this long (s)
+min_off_s = 20.0      # a stopped fan stays off at least this long (s)
 start_percent = 20    # start directly at this speed; also the floor while running
 temp_tau_s = 15.0     # slow temperature average for on/off decisions (0–120 s)
 ```
@@ -63,15 +64,23 @@ Every key is optional; an empty `[fan.zero_rpm]` table enables zero-RPM with
 the defaults above. Without the table the fans never stop.
 
 - The on/off decision uses its own slow temperature average. A 2-second burst
-  from 40 °C to 85 °C won't start a stopped fan, while sustained load starts it
-  within about 4 seconds.
-- A starting fan jumps straight to `start_percent`. A running fan never goes
-  below it. Fans can fail to start or stall at very low speeds, so the fans
-  are only ever off or at `start_percent` or above.
-- The fans only stop once their speed has come down to `start_percent`, never
-  straight from a higher speed.
-- A sustained emergency temperature and the sensor-failure safety speed always
-  start the fans.
+  from 40 °C to 85 °C won't start a stopped fan. Sustained load starts it
+  within about 4 s at 85 °C, or about 10 s at 60 °C.
+- A starting fan jumps straight to `start_percent` and then ramps up as usual.
+  A running fan never goes below it, even if `max_speed_percent` is lower. Fans
+  can fail to start or stall at very low speeds, so with zero-RPM the fans are
+  only ever off or at `start_percent` or above.
+- The fans stop at least `off_delay_s` after cooling, often later, because
+  their speed must first come down to `start_percent` (or to what the curve
+  asks for at that temperature).
+- **Back-off:** if a fan has to restart within 2 minutes of stopping, the load
+  is periodic, so the next stop waits twice as long (up to 5 minutes). Under
+  bursty work the fans therefore stay on at their floor instead of cycling. A
+  pause of 2 minutes or more resets the back-off.
+- Zero-RPM wins over `min_speed_percent`: the fans stop even if a minimum
+  speed is set.
+- A sustained emergency temperature, the sensor-failure safety speed, and an
+  implausible sensor reading always start the fans, even within `min_off_s`.
 
 On boards using the Uniwill "universal" EC fan control, `tuxedo-drivers` cannot
 reliably stop the fans. The driver itself lists the boards where stopping works

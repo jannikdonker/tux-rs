@@ -95,7 +95,7 @@ impl ProfileApplier {
     /// Engine config for `fan`: the profile's mode, limits and curve on top
     /// of the global tuning.
     fn fan_config_for(&self, fan: &FanProfileSettings) -> FanConfig {
-        FanConfig {
+        let config = FanConfig {
             mode: fan.mode,
             min_speed_percent: fan.min_speed_percent,
             max_speed_percent: fan.max_speed_percent,
@@ -103,7 +103,17 @@ impl ProfileApplier {
             curve: fan.curve.clone(),
             zero_rpm: fan.zero_rpm.clone(),
             ..self.fan_base.clone()
+        };
+        // Profiles come from disk or D-Bus unvalidated; a bad zero-RPM
+        // setting must not keep the fans stopped.
+        if let Some(Err(e)) = config.zero_rpm.as_ref().map(|z| z.validate()) {
+            warn!("ignoring invalid fan zero_rpm settings in profile: {e}");
+            return FanConfig {
+                zero_rpm: None,
+                ..config
+            };
         }
+        config
     }
 
     /// Set whether profiles control the keyboard brightness.
@@ -630,6 +640,22 @@ mod tests {
         assert_eq!(config.curve, profile.fan.curve, "profile curve wins");
         assert_eq!(config.active_poll_ms, 750);
         assert_eq!(config.smoothing, base.smoothing);
+    }
+
+    /// Review finding (Stage 4): profiles are not validated on load, so an
+    /// invalid zero-RPM table must be dropped rather than reach the engine.
+    #[test]
+    fn apply_drops_invalid_zero_rpm() {
+        let (tx, rx) = watch::channel(FanConfig::default());
+        let applier = ProfileApplier::new(tx, None, None, None, None, vec![], None);
+        let mut profile = test_profile_with_fan(FanMode::CustomCurve, true);
+        profile.fan.zero_rpm = Some(tux_core::fan_smoothing::ZeroRpm {
+            temp_tau_s: f32::NAN,
+            ..Default::default()
+        });
+        applier.apply(&profile).unwrap();
+        assert_eq!(rx.borrow().zero_rpm, None);
+        assert_eq!(rx.borrow().mode, FanMode::CustomCurve, "rest still applies");
     }
 
     #[test]

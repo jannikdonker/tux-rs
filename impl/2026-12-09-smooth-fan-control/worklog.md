@@ -22,3 +22,8 @@
 - Stage 3: curves in `tmp/profiles/` (≥ 20 % floor, Office gets a curve) and
   `just profiles-diff` / `profiles-install`. See `stage-3.md`.
 - User asked to deploy once reviews were done.
+
+## 2026-12-09 — Stage 4 (zero-RPM)
+
+- Added per-profile zero-RPM at user request; reviewed and fixed. See `worklog-4.md`,
+  `review-4.md`. Balanced and Max Battery in `tmp/profiles/` enable it.
