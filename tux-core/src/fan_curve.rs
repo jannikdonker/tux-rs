@@ -92,6 +92,8 @@ impl Default for FanConfig {
 
 /// Minimum poll interval to prevent busy-looping.
 const MIN_POLL_MS: u64 = 10;
+/// Maximum CustomCurve poll interval (matches the smoother's step clamp).
+const MAX_ACTIVE_POLL_MS: u64 = 5000;
 
 impl FanConfig {
     /// Validate the configuration, returning an error message if invalid.
@@ -101,6 +103,11 @@ impl FanConfig {
         }
         if self.idle_poll_ms < MIN_POLL_MS {
             return Err("idle_poll_ms too low (min 10)");
+        }
+        // The smoother clamps one step to 5 s; slower ticks would silently
+        // stretch ramps and the spin-down delay.
+        if self.active_poll_ms > MAX_ACTIVE_POLL_MS {
+            return Err("active_poll_ms too high (max 5000)");
         }
         if self.min_speed_percent > 100 {
             return Err("min_speed_percent must be 0–100");
@@ -363,6 +370,15 @@ mod tests {
     fn validate_rejects_low_poll_ms() {
         let cfg = FanConfig {
             active_poll_ms: 0,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_slow_active_poll() {
+        let cfg = FanConfig {
+            active_poll_ms: 5001,
             ..Default::default()
         };
         assert!(cfg.validate().is_err());

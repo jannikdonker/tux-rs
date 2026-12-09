@@ -32,3 +32,24 @@ status = "pending"
 priority = "low"
 context = "Only used in its own tests today."
 reasoning = "No runtime impact now."
+
+[[task]]
+description = "Merge partial SetFanCurve TOML onto the current config instead of serde defaults, so third-party clients can't reset [fan.smoothing] until the next profile apply."
+status = "pending"
+priority = "low"
+context = "Stage 2 review (Opus nit). FanConfig is #[serde(default)]; the TUI round-trips the full config so it is unaffected."
+reasoning = "No in-tree client sends partial configs."
+
+[[task]]
+description = "Engine test: PWM is rewritten on every tick at steady state (Uniwill EC override requirement)."
+status = "pending"
+priority = "low"
+context = "Stage 2 review (Opus). Behaviour unchanged by this feature; just untested."
+reasoning = "Cheap with a write-counting mock backend."
+
+[[task]]
+description = "Pre-existing: fan engine busy-loops if config_tx is dropped; Uniwill CustomCurve fault suspension only resumes on a config/mode change."
+status = "pending"
+priority = "low"
+context = "Stage 2 review (Opus), fan_engine.rs select! changed() branch."
+reasoning = "Out of scope; D-Bus keeps the sender alive in production."

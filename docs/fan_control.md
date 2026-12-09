@@ -23,8 +23,11 @@ short, audible bursts. The engine therefore smooths the curve output:
    The emergency bypass never slows the fans down. It still respects the
    profile's `max_speed_percent`.
 
-A new curve, for example after a profile switch, is approached with the same
-ramp. Lowering `max_speed_percent` takes effect immediately.
+A new curve, for example after switching between two curve profiles, is
+approached with the same ramp. Switching from an `Auto` or `Manual` profile
+starts the curve from the current temperature. After resuming from sleep, the
+curve also starts from the current temperature. Lowering `max_speed_percent`
+takes effect immediately.
 
 ## Profile settings
 
@@ -43,11 +46,14 @@ last point at the last point's speed.
 
 ## Global tuning (`/etc/tux-daemon/config.toml`)
 
-The tuning applies to every profile:
+The tuning applies to every profile. While a profile is active, its `mode`,
+`curve` and limits replace those keys from the global `[fan]` section; only the
+poll rates and `[fan.smoothing]` carry over. Changes here take effect after a
+daemon restart (`sudo systemctl restart tux-daemon`).
 
 ```toml
 [fan]
-active_poll_ms = 1000          # CustomCurve tick
+active_poll_ms = 1000          # CustomCurve tick (10–5000)
 idle_poll_ms = 2000            # Auto/Manual tick
 
 [fan.smoothing]

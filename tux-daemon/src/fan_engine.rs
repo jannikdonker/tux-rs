@@ -196,9 +196,13 @@ impl CurveState {
     /// Forget fault bookkeeping (after a config change) but keep the fan
     /// speed state, so the new config is approached smoothly.
     fn clear_faults(&mut self) {
+        if self.suspended {
+            // Firmware drove the fans meanwhile: the old speed state is stale.
+            *self = Self::default();
+            return;
+        }
         self.consecutive_implausible_temps = 0;
         self.consecutive_write_failures = 0;
-        self.suspended = false;
     }
 }
 
@@ -304,7 +308,7 @@ impl FanCurveEngine {
             // The smoother keeps its state so a new curve (e.g. a profile
             // switch) is approached with the usual ramp instead of a jump.
             if last_config.as_ref() != Some(&config) {
-                debug!("config change detected (value diff), clearing fault state");
+                debug!("fan config changed");
                 state.clear_faults();
                 last_config = Some(config.clone());
             }
@@ -357,7 +361,6 @@ impl FanCurveEngine {
                 _ = tokio::time::sleep(tokio::time::Duration::from_millis(poll_ms)) => {}
                 _ = self.config_rx.changed() => {
                     debug!("config change detected, re-evaluating");
-                    state.consecutive_implausible_temps = 0;
                     continue;
                 }
                 _ = shutdown.recv() => {
@@ -409,6 +412,9 @@ impl FanCurveEngine {
                     "failed to read temperature: {e}, setting {SAFETY_FAILURE_PERCENT}% safety after consecutive failure {n}"
                 );
                 self.set_all_percent(SAFETY_FAILURE_PERCENT);
+                // Leave the safety speed through the normal delay and ramp
+                // once the sensor recovers, not with a sudden drop.
+                state.smoother.hold_at_least(SAFETY_FAILURE_PERCENT);
                 return config.active_poll_ms;
             }
         };
@@ -842,6 +848,7 @@ mod tests {
         let out = sample_pwm(&backend, &temps).await;
 
         let peak = *out.iter().max().unwrap();
+        assert!(peak > percent_to_pwm(30), "spike was ignored: {out:?}");
         // The raw curve says 86 % at 85 °C.
         assert!(
             peak < percent_to_pwm(60),
@@ -849,6 +856,33 @@ mod tests {
         );
         assert!(direction_reversals(&out) <= 1, "fan burst: {out:?}");
         assert_eq!(*out.last().unwrap(), percent_to_pwm(30), "{out:?}");
+
+        drop(shutdown_tx);
+        handle.await.unwrap();
+    }
+
+    /// Bursty workload (85/50 °C alternating every 2–3 s): the fan settles
+    /// at a steady speed instead of chasing every burst.
+    #[tokio::test(start_paused = true)]
+    async fn alternating_bursts_settle_to_steady_speed() {
+        let backend = Arc::new(MockFanBackend::new(1));
+        backend.set_temp(50);
+        let (_config_tx, config_rx) = watch::channel(smooth_config());
+        let (shutdown_tx, handle) = spawn_engine(backend.clone(), config_rx);
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        let temps: Vec<u8> = (0..90).map(|i| if i % 5 < 2 { 85 } else { 50 }).collect();
+        let out = sample_pwm(&backend, &temps).await;
+        let tail = &out[30..];
+        let (lo, hi) = (*tail.iter().min().unwrap(), *tail.iter().max().unwrap());
+        assert!(
+            hi - lo <= percent_to_pwm(5),
+            "fan swings pwm {lo}–{hi}: {tail:?}"
+        );
+        assert!(
+            direction_reversals(tail) <= 2,
+            "fan chases bursts: {tail:?}"
+        );
 
         drop(shutdown_tx);
         handle.await.unwrap();
@@ -1220,6 +1254,171 @@ mod tests {
 
         drop(shutdown_tx);
         handle.await.unwrap();
+    }
+
+    fn secs(n: u64) -> tokio::time::Duration {
+        tokio::time::Duration::from_secs(n)
+    }
+
+    fn max_step(out: &[u8]) -> u8 {
+        out.windows(2)
+            .map(|w| (w[1] as i16 - w[0] as i16).unsigned_abs() as u8)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Ramps follow elapsed time, not the number of ticks.
+    #[tokio::test(start_paused = true)]
+    async fn ramp_rate_is_independent_of_poll_rate() {
+        let fast_cfg = FanConfig {
+            active_poll_ms: 250,
+            ..smooth_config()
+        };
+        let fast = Arc::new(MockFanBackend::new(1));
+        let slow = Arc::new(MockFanBackend::new(1));
+        fast.set_temp(50);
+        slow.set_temp(50);
+        let (_ftx, frx) = watch::channel(fast_cfg);
+        let (_stx, srx) = watch::channel(smooth_config());
+        let (fs, fh) = spawn_engine(fast.clone(), frx);
+        let (ss, sh) = spawn_engine(slow.clone(), srx);
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        fast.set_temp(85);
+        slow.set_temp(85);
+        for i in 0..20 {
+            tokio::time::sleep(secs(1)).await;
+            let (f, s) = (fast.read_pwm(0).unwrap(), slow.read_pwm(0).unwrap());
+            assert!(
+                (f as i16 - s as i16).abs() <= percent_to_pwm(5) as i16,
+                "t={i}s: 250 ms ticks pwm {f} vs 1 s ticks pwm {s}"
+            );
+        }
+
+        drop((fs, ss));
+        fh.await.unwrap();
+        sh.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sustained_emergency_heat_bypasses_ramp() {
+        let backend = Arc::new(MockFanBackend::new(1));
+        backend.set_temp(50);
+        let (_config_tx, config_rx) = watch::channel(smooth_config());
+        let (shutdown_tx, handle) = spawn_engine(backend.clone(), config_rx);
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        sample_pwm(&backend, &[50; 3]).await;
+
+        // Default curve at 95 °C: 70 + 30·20/25 = 94 %.
+        let out = sample_pwm(&backend, &[95; 4]).await;
+        assert!(
+            out[0] < percent_to_pwm(94),
+            "bypass before the hold: {out:?}"
+        );
+        assert_eq!(out[2], percent_to_pwm(94), "bypass after 3 s: {out:?}");
+
+        drop(shutdown_tx);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cooling_holds_then_ramps_down_gently() {
+        let backend = Arc::new(MockFanBackend::new(1));
+        backend.set_temp(80);
+        let (_config_tx, config_rx) = watch::channel(smooth_config());
+        let (shutdown_tx, handle) = spawn_engine(backend.clone(), config_rx);
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        sample_pwm(&backend, &[80; 5]).await;
+
+        let out = sample_pwm(&backend, &[50; 40]).await;
+        assert!(out[..9].iter().all(|&p| p == out[0]), "delay: {out:?}");
+        assert!(out[39] < out[0], "never slowed down: {out:?}");
+        assert!(max_step(&out) <= 3, "≈1 %/s expected: {out:?}");
+
+        drop(shutdown_tx);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reentering_custom_curve_starts_fresh() {
+        let backend = Arc::new(MockFanBackend::new(1));
+        backend.set_temp(85);
+        let (config_tx, config_rx) = watch::channel(smooth_config());
+        let (shutdown_tx, handle) = spawn_engine(backend.clone(), config_rx);
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        sample_pwm(&backend, &[85; 5]).await;
+
+        config_tx.send_modify(|c| c.mode = FanMode::Auto);
+        sample_pwm(&backend, &[50; 3]).await;
+        config_tx.send_modify(|c| c.mode = FanMode::CustomCurve);
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        // No stale high speed held through the spin-down delay.
+        assert_eq!(backend.read_pwm(0).unwrap(), percent_to_pwm(30));
+
+        drop(shutdown_tx);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lowered_max_speed_applies_on_next_tick() {
+        let backend = Arc::new(MockFanBackend::new(1));
+        backend.set_temp(80);
+        let (config_tx, config_rx) = watch::channel(smooth_config());
+        let (shutdown_tx, handle) = spawn_engine(backend.clone(), config_rx);
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        assert_eq!(backend.read_pwm(0).unwrap(), percent_to_pwm(76));
+
+        config_tx.send_modify(|c| c.max_speed_percent = 40);
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        assert_eq!(backend.read_pwm(0).unwrap(), percent_to_pwm(40));
+
+        drop(shutdown_tx);
+        handle.await.unwrap();
+    }
+
+    /// Review finding (2026-12-09): after the 60 % sensor-failure safety
+    /// speed, recovery must not drop the fan back in one step.
+    #[tokio::test(start_paused = true)]
+    async fn recovery_from_safety_speed_ramps_down() {
+        let backend = Arc::new(MockFanBackend::new(1));
+        backend.set_temp(50);
+        let (_config_tx, config_rx) = watch::channel(smooth_config());
+        let (shutdown_tx, handle) = spawn_engine(backend.clone(), config_rx);
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        sample_pwm(&backend, &[50; 3]).await;
+
+        backend.set_fail_temp(true);
+        tokio::time::sleep(secs(6)).await;
+        assert_eq!(backend.read_pwm(0).unwrap(), percent_to_pwm(60));
+
+        backend.set_fail_temp(false);
+        let mut out = vec![backend.read_pwm(0).unwrap()];
+        out.extend(sample_pwm(&backend, &[50; 45]).await);
+        assert!(max_step(&out) <= 3, "abrupt change after recovery: {out:?}");
+        assert_eq!(*out.last().unwrap(), percent_to_pwm(30), "{out:?}");
+
+        drop(shutdown_tx);
+        handle.await.unwrap();
+    }
+
+    #[test]
+    fn config_change_after_suspend_resets_speed_state() {
+        let cfg = smooth_config();
+        let mut state = CurveState::default();
+        state.smoother.step(&cfg, 85, 1.0);
+        state.last_pwm = Some(200);
+        state.suspended = true;
+        state.clear_faults();
+        assert!(!state.suspended);
+        assert_eq!(state.smoother.output_percent(), None);
+        assert_eq!(state.last_pwm, None);
+
+        // Without a suspend, the speed state survives a config change.
+        state.smoother.step(&cfg, 85, 1.0);
+        state.consecutive_write_failures = 2;
+        state.clear_faults();
+        assert_eq!(state.consecutive_write_failures, 0);
+        assert!(state.smoother.output_percent().is_some());
     }
 
     /// A new curve (e.g. a profile switch) is approached with the normal ramp

@@ -25,8 +25,9 @@ use crate::fan_curve::FanConfig;
 
 /// Largest time step accepted by [`FanSmoother::step`], in seconds.
 ///
-/// Guards against huge jumps after suspend or a stalled task: one step never
-/// moves the output by more than this much time's worth of ramping.
+/// Guards against huge jumps after a stalled task or a long sensor-fault hold:
+/// one step never moves the output by more than this much time's worth of
+/// ramping. (The daemon's monotonic clock does not advance during suspend.)
 const MAX_STEP_S: f32 = 5.0;
 
 /// Tuning for [`FanSmoother`]. Lives in `[fan.smoothing]` in `config.toml`.
@@ -134,6 +135,17 @@ impl FanSmoother {
     /// Filtered temperature in °C, if a sample was processed.
     pub fn filtered_temp(&self) -> Option<f32> {
         self.state.map(|s| s.filtered_temp)
+    }
+
+    /// Raise the output to at least `percent` because something else (e.g. a
+    /// safety fallback) drove the fans there. The fan then comes back down
+    /// through the normal delay and ramp instead of dropping in one step.
+    /// No effect before the first sample.
+    pub fn hold_at_least(&mut self, percent: u8) {
+        if let Some(st) = &mut self.state {
+            st.output = st.output.max(percent.min(100) as f32);
+            st.below_for_s = 0.0;
+        }
     }
 
     /// Feed one temperature sample taken `dt_s` seconds after the previous
@@ -535,6 +547,19 @@ mod tests {
         let tail = &out[60..];
         let (lo, hi) = (tail.iter().min().unwrap(), tail.iter().max().unwrap());
         assert!(hi - lo <= 8, "swings {lo}–{hi}%: {tail:?}");
+    }
+
+    #[test]
+    fn hold_at_least_ramps_back_down() {
+        let cfg = balanced();
+        let mut s = FanSmoother::new();
+        s.hold_at_least(60);
+        assert_eq!(s.output_percent(), None, "no state, no effect");
+        run(&mut s, &cfg, [45; 3]);
+        s.hold_at_least(60);
+        let out = run(&mut s, &cfg, [45; 15]);
+        assert!(out[..10].iter().all(|&p| p == 60), "{out:?}");
+        assert_eq!(out[14], 55, "1 %/s after the delay: {out:?}");
     }
 
     #[test]

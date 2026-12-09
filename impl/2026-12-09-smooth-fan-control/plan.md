@@ -35,7 +35,8 @@ EC zone generation unaffected.
 
 - `fan_engine.rs`: replace the hysteresis block with `FanSmoother`, fixed
   1 s tick in CustomCurve (smooth ramps need regular ticks; Uniwill re-writes
-  each tick anyway), reset the smoother on config/mode change, measure real
+  each tick anyway), reset the smoother only when entering CustomCurve (config
+  changes ramp; decided during Stage 1 review), measure real
   `dt` with `tokio::time::Instant` (works with paused-time tests).
 - `profile_apply.rs`: profile curve/min/max/offset + **global tuning
   from `config.toml [fan]`** instead of `FanConfig::default()`; pass

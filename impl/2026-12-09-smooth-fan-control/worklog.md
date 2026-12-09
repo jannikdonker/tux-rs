@@ -12,3 +12,13 @@
   (currently firmware Auto) in Stage 3.
 - Branch `feat/smooth-fan-control` cut from `feat/gnome-power-profiles`
   (that is what runs on the machine).
+
+## 2026-12-09 — Stages 1–3
+
+- Stage 1: `FanSmoother` in tux-core + review fixes (emergency needs 3 s of sustained
+  heat). See `worklog-1.md`, `review-1.md`.
+- Stage 2: engine and profile wiring + review fixes (resume-from-sleep regression,
+  safety recovery). See `worklog-2.md`, `review-2.md`.
+- Stage 3: curves in `tmp/profiles/` (≥ 20 % floor, Office gets a curve) and
+  `just profiles-diff` / `profiles-install`. See `stage-3.md`.
+- User asked to deploy once reviews were done.

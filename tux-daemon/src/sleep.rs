@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use tux_core::backend::fan::FanBackend;
-use tux_core::fan_curve::FanConfig;
+use tux_core::fan_curve::{FanConfig, FanMode};
 
 use crate::hid::KeyboardLed;
 
@@ -61,6 +61,13 @@ impl SleepHandler {
         // 1. Save current fan config.
         let config = self.fan_config_rx.borrow().clone();
         *self.saved_state.lock().unwrap() = Some(SavedState { fan_config: config });
+
+        // Put the engine into Auto too: it stops rewriting PWM before sleep,
+        // and resume becomes a real mode change, so the curve restarts from
+        // the current temperature instead of ramping down from the
+        // pre-suspend speed (the engine's clock does not run during sleep).
+        self.fan_config_tx
+            .send_if_modified(|c| std::mem::replace(&mut c.mode, FanMode::Auto) != FanMode::Auto);
 
         // 2. Restore fans to auto (safe for sleep).
         if let Some(ref backend) = self.fan_backend {
@@ -187,7 +194,6 @@ trait LogindManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tux_core::fan_curve::{FanConfig, FanMode};
     use tux_core::mock::fan::MockFanBackend;
 
     #[test]
@@ -253,8 +259,8 @@ mod tests {
         handler.on_suspend();
         assert!(backend.is_auto(0));
 
-        // Overwrite config to simulate engine clearing it during suspend.
-        tx.send(FanConfig::default()).unwrap();
+        // Suspend hands the engine to Auto as well.
+        assert_eq!(handler.fan_config_rx.borrow().mode, FanMode::Auto);
 
         // Resume.
         handler.on_resume();
