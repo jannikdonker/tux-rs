@@ -387,7 +387,8 @@ async fn main() -> anyhow::Result<()> {
             display_backlight.clone(),
         )
         .with_device_quirks(device.descriptor.product_sku)
-        .with_keyboard_control(config.daemon.profile_keyboard_control),
+        .with_keyboard_control(config.daemon.profile_keyboard_control)
+        .with_fan_tuning(config.fan.clone()),
     );
 
     // 6c. Start power state monitor and auto-switch task.

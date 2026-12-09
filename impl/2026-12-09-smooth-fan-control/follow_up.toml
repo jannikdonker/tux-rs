@@ -11,3 +11,24 @@ status = "pending"
 priority = "low"
 context = "With smoothing the fan intentionally lags the raw temperature, which may look like a bug in the TUI."
 reasoning = "Would need a new D-Bus field; not required for the fix."
+
+[[task]]
+description = "Seed FanSmoother from the current PWM (read_pwm) when entering CustomCurve, so switching from an Auto profile (Office) to a curve profile ramps instead of jumping."
+status = "pending"
+priority = "medium"
+context = "Stage 1 review (Opus #3). Today the first CustomCurve sample jumps to the curve value at the raw temperature."
+reasoning = "Needs care: read_pwm is 0/unknown on some backends and right after boot; mock backends return 0 and would turn every first tick into a ramp from 0."
+
+[[task]]
+description = "Interpolate the curve in f32 so the target is continuous (no 1 % jitter from 1 °C rounding)."
+status = "pending"
+priority = "low"
+context = "Stage 1 review (Opus nit): ±2 °C sensor noise gives ~30 one-percent changes per 10 min."
+reasoning = "Inaudible; the spin-down delay already suppresses downward jitter."
+
+[[task]]
+description = "curve_to_ec_zones ignores max/offset; take &FanConfig and use speed_for_temp if EC-table mode is ever wired up."
+status = "pending"
+priority = "low"
+context = "Only used in its own tests today."
+reasoning = "No runtime impact now."

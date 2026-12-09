@@ -111,6 +111,8 @@ impl ProfileStore {
         };
         profile.fan.mode = config.mode;
         profile.fan.min_speed_percent = config.min_speed_percent;
+        profile.fan.max_speed_percent = config.max_speed_percent;
+        profile.fan.offset_speed_percent = config.offset_speed_percent;
         profile.fan.curve = config.curve.clone();
         let snapshot = profile.clone();
         self.persist_profile(&snapshot)?;
@@ -343,6 +345,26 @@ mod tests {
         let retrieved = store.get("my-gaming").unwrap();
         assert_eq!(retrieved.name, "Test my-gaming");
         assert_eq!(store.list().len(), 5); // 4 builtins + 1 custom
+    }
+
+    /// Regression (2026-12-09): fan max/offset now live in the engine
+    /// config, so saving a curve from the TUI must persist them, not reset them.
+    #[test]
+    fn update_fan_settings_persists_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ProfileStore::new(dir.path()).unwrap();
+        let id = store.create(test_profile("fan-limits")).unwrap();
+        let config = tux_core::fan_curve::FanConfig {
+            max_speed_percent: 80,
+            offset_speed_percent: -5,
+            ..Default::default()
+        };
+        store.update_fan_settings(&id, &config).unwrap();
+
+        let reloaded = ProfileStore::new(dir.path()).unwrap();
+        let fan = &reloaded.get(&id).unwrap().fan;
+        assert_eq!(fan.max_speed_percent, 80);
+        assert_eq!(fan.offset_speed_percent, -5);
     }
 
     #[test]

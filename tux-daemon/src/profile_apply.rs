@@ -7,7 +7,7 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use tux_core::fan_curve::{FanConfig, FanMode};
-use tux_core::profile::TuxProfile;
+use tux_core::profile::{FanProfileSettings, TuxProfile};
 
 use crate::charging::ChargingBackend;
 use crate::cpu::governor::CpuGovernor;
@@ -56,6 +56,9 @@ pub struct ProfileApplier {
     ac_epp_override: Option<&'static str>,
     /// Whether profiles set the keyboard brightness (shared with D-Bus settings).
     keyboard_control: Arc<AtomicBool>,
+    /// Global fan engine tuning (`config.toml [fan]`): poll rates and
+    /// smoothing. Profiles override only mode, limits and curve.
+    fan_base: FanConfig,
 }
 
 impl ProfileApplier {
@@ -78,6 +81,27 @@ impl ProfileApplier {
             display,
             ac_epp_override: None,
             keyboard_control: Arc::new(AtomicBool::new(true)),
+            fan_base: FanConfig::default(),
+        }
+    }
+
+    /// Use the daemon's `[fan]` config for engine tuning (poll rates,
+    /// smoothing) instead of the built-in defaults.
+    pub fn with_fan_tuning(mut self, base: FanConfig) -> Self {
+        self.fan_base = base;
+        self
+    }
+
+    /// Engine config for `fan`: the profile's mode, limits and curve on top
+    /// of the global tuning.
+    fn fan_config_for(&self, fan: &FanProfileSettings) -> FanConfig {
+        FanConfig {
+            mode: fan.mode,
+            min_speed_percent: fan.min_speed_percent,
+            max_speed_percent: fan.max_speed_percent,
+            offset_speed_percent: fan.offset_speed_percent,
+            curve: fan.curve.clone(),
+            ..self.fan_base.clone()
         }
     }
 
@@ -170,12 +194,7 @@ impl ProfileApplier {
     fn apply_inner(&self, profile: &TuxProfile, epp: EppChoice) -> anyhow::Result<()> {
         // 1. Update fan curve engine config from profile.
         if profile.fan.enabled {
-            let fan_config = FanConfig {
-                mode: profile.fan.mode,
-                min_speed_percent: profile.fan.min_speed_percent,
-                curve: profile.fan.curve.clone(),
-                ..FanConfig::default()
-            };
+            let fan_config = self.fan_config_for(&profile.fan);
             self.fan_config_tx.send(fan_config)?;
             info!(
                 "applied fan settings from profile '{}': mode={:?}",
@@ -185,7 +204,7 @@ impl ProfileApplier {
             // Fan control disabled → set to auto.
             let auto_config = FanConfig {
                 mode: FanMode::Auto,
-                ..FanConfig::default()
+                ..self.fan_base.clone()
             };
             self.fan_config_tx.send(auto_config)?;
             info!(
@@ -578,6 +597,52 @@ mod tests {
         assert_eq!(config.min_speed_percent, 20);
         assert_eq!(config.curve.len(), 2);
         assert_eq!(config.curve[0].temp, 50);
+    }
+
+    /// Regression (2026-12-09): profile max/offset were silently dropped and
+    /// the global `[fan]` tuning was replaced by built-in defaults.
+    #[test]
+    fn apply_passes_profile_limits_and_global_tuning() {
+        let (tx, rx) = watch::channel(FanConfig::default());
+        let base = FanConfig {
+            active_poll_ms: 750,
+            smoothing: tux_core::fan_smoothing::FanSmoothing {
+                ramp_down_pct_per_s: 0.5,
+                ..Default::default()
+            },
+            ..FanConfig::default()
+        };
+        let applier = ProfileApplier::new(tx, None, None, None, None, vec![], None)
+            .with_fan_tuning(base.clone());
+
+        let mut profile = test_profile_with_fan(FanMode::CustomCurve, true);
+        profile.fan.max_speed_percent = 80;
+        profile.fan.offset_speed_percent = -5;
+        applier.apply(&profile).unwrap();
+
+        let config = rx.borrow();
+        assert_eq!(config.max_speed_percent, 80);
+        assert_eq!(config.offset_speed_percent, -5);
+        assert_eq!(config.min_speed_percent, 20, "profile min wins over base");
+        assert_eq!(config.curve, profile.fan.curve, "profile curve wins");
+        assert_eq!(config.active_poll_ms, 750);
+        assert_eq!(config.smoothing, base.smoothing);
+    }
+
+    #[test]
+    fn apply_disabled_fan_keeps_global_tuning() {
+        let (tx, rx) = watch::channel(FanConfig::default());
+        let base = FanConfig {
+            idle_poll_ms: 3000,
+            ..FanConfig::default()
+        };
+        let applier =
+            ProfileApplier::new(tx, None, None, None, None, vec![], None).with_fan_tuning(base);
+        applier
+            .apply(&test_profile_with_fan(FanMode::CustomCurve, false))
+            .unwrap();
+        assert_eq!(rx.borrow().mode, FanMode::Auto);
+        assert_eq!(rx.borrow().idle_poll_ms, 3000);
     }
 
     #[test]

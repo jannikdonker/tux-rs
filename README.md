@@ -98,6 +98,10 @@ flox activate -- just reliability-test
 
 **Prerequisite:** Install [tuxedo-drivers](https://github.com/tuxedocomputers/tuxedo-drivers) for your kernel (available via DKMS or your distro's package manager).
 
+### Fan Control
+
+In `CustomCurve` mode the fans follow a smoothed temperature with ramp limits and a spin-down delay, so short CPU temperature spikes don't make them surge in bursts. Sustained high temperature (≥ 90 °C for 3 s by default) bypasses the smoothing. See [docs/fan_control.md](docs/fan_control.md) for profile curve settings and the global `[fan.smoothing]` tuning.
+
 ### Desktop Power Mode (GNOME / KDE)
 
 `tux-daemon` can replace `power-profiles-daemon` directly via `org.freedesktop.UPower.PowerProfiles` and `net.hadess.PowerProfiles`, mapping `power-saver` / `balanced` / `performance` in GNOME Quick Settings, KDE PowerDevil, and `powerprofilesctl` to full `tux-daemon` profiles (fans, CPU governor/EPP, TDP, GPU cTGP, keyboard/display). On systemd: `just ppd-mask && just deploy-daemon`. See [docs/power_profiles.md](docs/power_profiles.md) for configuration, precedence, init-system notes, and verification.

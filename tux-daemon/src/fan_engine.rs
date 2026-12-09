@@ -7,11 +7,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::sync::{broadcast, watch};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::cpu::sampler::CpuSampler;
 use tux_core::backend::fan::FanBackend;
-use tux_core::fan_curve::{FanConfig, FanMode, interpolate, percent_to_pwm};
+use tux_core::fan_curve::{FanConfig, FanMode, percent_to_pwm};
+use tux_core::fan_smoothing::FanSmoother;
 
 /// Number of consecutive temperature-read failures tolerated before forcing
 /// a reduced safety PWM when the engine already has a previously computed setpoint.
@@ -175,6 +177,31 @@ impl CpuTempSource for HwmonCpuTempSource {
     }
 }
 
+/// State of the CustomCurve control loop, reset when CustomCurve is entered.
+#[derive(Debug, Default)]
+struct CurveState {
+    /// Temperature filter and ramp limiter producing the fan speed.
+    smoother: FanSmoother,
+    /// When the smoother was last stepped, to measure the elapsed time.
+    last_tick: Option<Instant>,
+    /// Last PWM written by the curve; held on transient sensor faults.
+    last_pwm: Option<u8>,
+    consecutive_implausible_temps: u32,
+    consecutive_write_failures: u32,
+    /// CustomCurve gave up after repeated faults and handed fans to firmware.
+    suspended: bool,
+}
+
+impl CurveState {
+    /// Forget fault bookkeeping (after a config change) but keep the fan
+    /// speed state, so the new config is approached smoothly.
+    fn clear_faults(&mut self) {
+        self.consecutive_implausible_temps = 0;
+        self.consecutive_write_failures = 0;
+        self.suspended = false;
+    }
+}
+
 /// Core fan control loop: polls temperature, interpolates curve, writes PWM.
 pub struct FanCurveEngine {
     backend: Arc<dyn FanBackend>,
@@ -265,27 +292,20 @@ impl FanCurveEngine {
 
     /// Run the engine until a shutdown signal is received.
     pub async fn run(&mut self, mut shutdown: broadcast::Receiver<()>) {
-        let mut last_temp: Option<u8> = None;
-        let mut last_pwm: Option<u8> = None;
-        let mut consecutive_implausible_temps: u32 = 0;
-        let mut consecutive_write_failures: u32 = 0;
+        let mut state = CurveState::default();
         let mut current_mode = FanMode::Auto;
         let mut last_config: Option<FanConfig> = None;
-        let mut custom_curve_suspended = false;
 
         loop {
             let config = self.config_rx.borrow_and_update().clone();
 
             // Detect config changes by value comparison — eliminates the
             // TOCTOU race between has_changed() and borrow_and_update().
-            let config_changed = last_config.as_ref() != Some(&config);
-            if config_changed {
-                debug!("config change detected (value diff), resetting hysteresis");
-                last_temp = None;
-                last_pwm = None;
-                consecutive_implausible_temps = 0;
-                consecutive_write_failures = 0;
-                custom_curve_suspended = false;
+            // The smoother keeps its state so a new curve (e.g. a profile
+            // switch) is approached with the usual ramp instead of a jump.
+            if last_config.as_ref() != Some(&config) {
+                debug!("config change detected (value diff), clearing fault state");
+                state.clear_faults();
                 last_config = Some(config.clone());
             }
 
@@ -296,14 +316,11 @@ impl FanCurveEngine {
                     FanMode::Auto => self.set_all_auto(),
                     FanMode::Manual => {
                         // Setpoints will be read from manual_pwms_rx; no local state to clear.
-                        consecutive_write_failures = 0;
+                        state.consecutive_write_failures = 0;
                     }
                     FanMode::CustomCurve => {
-                        last_temp = None;
-                        last_pwm = None;
-                        consecutive_implausible_temps = 0;
-                        consecutive_write_failures = 0;
-                        custom_curve_suspended = false;
+                        // The fans were driven by something else: start over.
+                        state = CurveState::default();
                     }
                 }
                 current_mode = config.mode;
@@ -328,17 +345,10 @@ impl FanCurveEngine {
                     config.idle_poll_ms
                 }
                 FanMode::CustomCurve => {
-                    if custom_curve_suspended {
+                    if state.suspended {
                         config.idle_poll_ms
                     } else {
-                        self.tick_custom_curve(
-                            &config,
-                            &mut last_temp,
-                            &mut last_pwm,
-                            &mut consecutive_implausible_temps,
-                            &mut consecutive_write_failures,
-                            &mut custom_curve_suspended,
-                        )
+                        self.tick_custom_curve(&config, &mut state)
                     }
                 }
             };
@@ -347,9 +357,7 @@ impl FanCurveEngine {
                 _ = tokio::time::sleep(tokio::time::Duration::from_millis(poll_ms)) => {}
                 _ = self.config_rx.changed() => {
                     debug!("config change detected, re-evaluating");
-                    last_temp = None;
-                    last_pwm = None;
-                    consecutive_implausible_temps = 0;
+                    state.consecutive_implausible_temps = 0;
                     continue;
                 }
                 _ = shutdown.recv() => {
@@ -363,19 +371,14 @@ impl FanCurveEngine {
 
     /// Execute one CustomCurve tick. Returns the poll interval to use.
     ///
-    /// PWM is always re-written on every tick, even when hysteresis
-    /// suppresses speed recalculation.  Some ECs (notably Uniwill with
-    /// universal fan tables) run their own internal ramp-up loop and
-    /// will override a stale PWM value within seconds.
-    fn tick_custom_curve(
-        &self,
-        config: &FanConfig,
-        last_temp: &mut Option<u8>,
-        last_pwm: &mut Option<u8>,
-        consecutive_implausible_temps: &mut u32,
-        consecutive_write_failures: &mut u32,
-        custom_curve_suspended: &mut bool,
-    ) -> u64 {
+    /// The curve is evaluated through [`FanSmoother`], which filters the
+    /// temperature and limits how fast the fan speed may change, so the loop
+    /// polls at the steady `active_poll_ms` rate to keep ramps smooth.
+    ///
+    /// PWM is always re-written on every tick. Some ECs (notably Uniwill with
+    /// universal fan tables) run their own internal ramp-up loop and will
+    /// override a stale PWM value within seconds.
+    fn tick_custom_curve(&self, config: &FanConfig, state: &mut CurveState) -> u64 {
         let temp = match self.read_control_temp() {
             Ok(t) => {
                 self.consecutive_failures.store(0, Ordering::Relaxed);
@@ -390,11 +393,11 @@ impl FanCurveEngine {
                         "failed to read temperature repeatedly ({e}); suspending CustomCurve and falling back to Auto after {n} consecutive failures"
                     );
                     self.set_all_auto();
-                    *custom_curve_suspended = true;
+                    state.suspended = true;
                     return config.idle_poll_ms;
                 }
                 if n < SAFETY_FAILURE_THRESHOLD
-                    && let Some(pwm) = *last_pwm
+                    && let Some(pwm) = state.last_pwm
                 {
                     warn!(
                         "failed to read temperature: {e}, keeping previous PWM {pwm} on transient failure {n}/{SAFETY_FAILURE_THRESHOLD}"
@@ -411,11 +414,11 @@ impl FanCurveEngine {
         };
 
         if temp >= IMPLAUSIBLE_TEMP_C {
-            *consecutive_implausible_temps += 1;
-            let n = *consecutive_implausible_temps;
+            state.consecutive_implausible_temps += 1;
+            let n = state.consecutive_implausible_temps;
             let cpu_load = self.sample_cpu_load_percent().unwrap_or(100.0);
             if cpu_load < IMPLAUSIBLE_TEMP_CPU_LOAD_MIN_PERCENT {
-                if let Some(pwm) = *last_pwm {
+                if let Some(pwm) = state.last_pwm {
                     warn!(
                         "implausible temperature {temp}°C with low CPU load {cpu_load:.1}%: keeping previous PWM {pwm}"
                     );
@@ -428,7 +431,7 @@ impl FanCurveEngine {
             }
 
             if n < IMPLAUSIBLE_TEMP_THRESHOLD {
-                if let Some(pwm) = *last_pwm {
+                if let Some(pwm) = state.last_pwm {
                     warn!(
                         "implausible temperature {temp}°C observed {n}/{IMPLAUSIBLE_TEMP_THRESHOLD}: keeping previous PWM {pwm}"
                     );
@@ -441,42 +444,24 @@ impl FanCurveEngine {
                 );
             }
         } else {
-            *consecutive_implausible_temps = 0;
+            state.consecutive_implausible_temps = 0;
         }
 
-        // Hysteresis check — only recalculate speed when temp changed enough.
-        let poll_ms;
-        let pwm = if let Some(prev) = *last_temp {
-            let diff = (temp as i16 - prev as i16).unsigned_abs() as u8;
-            if diff < config.hysteresis_degrees {
-                poll_ms = config.idle_poll_ms;
-                // Re-use last computed PWM (still re-written below).
-                match *last_pwm {
-                    Some(p) => p,
-                    None => {
-                        // Should not happen, but compute anyway.
-                        let speed = interpolate(&config.curve, temp).max(config.min_speed_percent);
-                        percent_to_pwm(speed)
-                    }
-                }
-            } else {
-                *last_temp = Some(temp);
-                poll_ms = config.active_poll_ms;
-                let speed = interpolate(&config.curve, temp).max(config.min_speed_percent);
-                let p = percent_to_pwm(speed);
-                debug!("temp={temp}°C → speed={speed}% → pwm={p}");
-                p
-            }
-        } else {
-            *last_temp = Some(temp);
-            poll_ms = config.active_poll_ms;
-            let speed = interpolate(&config.curve, temp).max(config.min_speed_percent);
-            let p = percent_to_pwm(speed);
-            debug!("temp={temp}°C → speed={speed}% → pwm={p}");
-            p
-        };
+        let now = Instant::now();
+        let dt_s = state
+            .last_tick
+            .map_or(0.0, |t| now.duration_since(t).as_secs_f32());
+        state.last_tick = Some(now);
 
-        *last_pwm = Some(pwm);
+        let speed = state.smoother.step(config, temp, dt_s);
+        let pwm = percent_to_pwm(speed);
+        if state.last_pwm != Some(pwm) {
+            debug!(
+                "temp={temp}°C filtered={:.1}°C → speed={speed}% → pwm={pwm}",
+                state.smoother.filtered_temp().unwrap_or(temp as f32)
+            );
+        }
+        state.last_pwm = Some(pwm);
 
         // Always write PWM — the EC may override stale values.
         let num_fans = self.backend.num_fans();
@@ -489,23 +474,23 @@ impl FanCurveEngine {
         }
 
         if write_errors == 0 {
-            *consecutive_write_failures = 0;
+            state.consecutive_write_failures = 0;
         } else {
-            *consecutive_write_failures += 1;
+            state.consecutive_write_failures += 1;
             if self.backend.requires_manual_reapply()
-                && *consecutive_write_failures >= CUSTOM_CURVE_SUSPEND_FAILURE_THRESHOLD
+                && state.consecutive_write_failures >= CUSTOM_CURVE_SUSPEND_FAILURE_THRESHOLD
             {
                 warn!(
                     "failed to write PWM repeatedly ({} consecutive ticks); suspending CustomCurve and falling back to Auto",
-                    *consecutive_write_failures
+                    state.consecutive_write_failures
                 );
                 self.set_all_auto();
-                *custom_curve_suspended = true;
+                state.suspended = true;
                 return config.idle_poll_ms;
             }
         }
 
-        poll_ms
+        config.active_poll_ms
     }
 
     fn sample_cpu_load_percent(&self) -> io::Result<f32> {
@@ -574,6 +559,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::fs;
     use tux_core::fan_curve::FanCurvePoint;
+    use tux_core::fan_smoothing::FanSmoothing;
     use tux_core::mock::fan::MockFanBackend;
 
     struct MockCpuLoadSource {
@@ -769,25 +755,6 @@ mod tests {
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
     }
 
-    /// Poll the mock backend until fan 0 reaches the expected PWM value,
-    /// or panic after a generous timeout.  Eliminates timing-dependent
-    /// flakiness that a fixed sleep cannot guarantee.
-    async fn await_pwm(backend: &MockFanBackend, expected: u8) {
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
-        loop {
-            if backend.read_pwm(0).unwrap() == expected {
-                return;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                panic!(
-                    "timed out waiting for pwm={expected}, got {}",
-                    backend.read_pwm(0).unwrap()
-                );
-            }
-            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn custom_curve_writes_correct_pwm() {
         let backend = Arc::new(MockFanBackend::new(2));
@@ -816,42 +783,92 @@ mod tests {
         assert_eq!(pwm1, 158, "fan1 PWM should be 158 for 70°C");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hysteresis_prevents_update() {
-        let backend = Arc::new(MockFanBackend::new(1));
-        backend.set_temp(70);
-
-        let config = FanConfig {
-            hysteresis_degrees: 5,
-            active_poll_ms: 10,
-            idle_poll_ms: 10,
+    /// Config with the production poll rate, for paused-time smoothing tests.
+    fn smooth_config() -> FanConfig {
+        FanConfig {
+            min_speed_percent: 0,
             ..FanConfig::default()
-        };
-        let (_config_tx, config_rx) = watch::channel(config);
-        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        }
+    }
 
-        let engine_backend = backend.clone();
+    fn spawn_engine(
+        backend: Arc<MockFanBackend>,
+        config_rx: watch::Receiver<FanConfig>,
+    ) -> (broadcast::Sender<()>, tokio::task::JoinHandle<()>) {
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
         let handle = tokio::spawn(async move {
-            let mut engine = FanCurveEngine::new(engine_backend, config_rx);
+            let mut engine = FanCurveEngine::new(backend, config_rx);
             engine.run(shutdown_rx).await;
         });
+        (shutdown_tx, handle)
+    }
 
-        // Let first tick happen at 70°C.
-        settle().await;
-        let pwm_70 = backend.read_pwm(0).unwrap();
+    /// Sample fan 0's PWM once per (virtual) second while `temps` play out.
+    async fn sample_pwm(backend: &MockFanBackend, temps: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(temps.len());
+        for &t in temps {
+            backend.set_temp(t);
+            tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
+            out.push(backend.read_pwm(0).unwrap());
+        }
+        out
+    }
 
-        // Change temp by 2°C (below hysteresis of 5) — should NOT update.
-        backend.set_temp(72);
-        settle().await;
-        let pwm_72 = backend.read_pwm(0).unwrap();
-        assert_eq!(pwm_70, pwm_72, "PWM should not change within hysteresis");
+    fn direction_reversals(out: &[u8]) -> usize {
+        let dirs: Vec<i16> = out
+            .windows(2)
+            .map(|w| (w[1] as i16 - w[0] as i16).signum())
+            .filter(|&d| d != 0)
+            .collect();
+        dirs.windows(2).filter(|w| w[0] != w[1]).count()
+    }
 
-        // Change temp by 10°C (above hysteresis) — SHOULD update.
-        backend.set_temp(80);
-        settle().await;
-        let pwm_80 = backend.read_pwm(0).unwrap();
-        // 80°C → between 75→70% and 100→100% = 76% → pwm = (76 * 255 + 50) / 100 = 194
-        assert_eq!(pwm_80, 194, "PWM should update after exceeding hysteresis");
+    /// Regression (2026-12-09): a 2 s CPU temperature spike used to drive the
+    /// fans straight to the curve value and back, an audible burst.
+    #[tokio::test(start_paused = true)]
+    async fn short_temperature_spike_does_not_burst() {
+        let backend = Arc::new(MockFanBackend::new(1));
+        backend.set_temp(50);
+        let (_config_tx, config_rx) = watch::channel(smooth_config());
+        let (shutdown_tx, handle) = spawn_engine(backend.clone(), config_rx);
+        // Offset sampling from the engine's ticks.
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        let idle = sample_pwm(&backend, &[50; 5]).await;
+        assert_eq!(*idle.last().unwrap(), percent_to_pwm(30));
+
+        let mut temps = vec![85, 85];
+        temps.extend([50; 60]);
+        let out = sample_pwm(&backend, &temps).await;
+
+        let peak = *out.iter().max().unwrap();
+        // The raw curve says 86 % at 85 °C.
+        assert!(
+            peak < percent_to_pwm(60),
+            "spike drove fan to pwm {peak}: {out:?}"
+        );
+        assert!(direction_reversals(&out) <= 1, "fan burst: {out:?}");
+        assert_eq!(*out.last().unwrap(), percent_to_pwm(30), "{out:?}");
+
+        drop(shutdown_tx);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sustained_heat_ramps_up_gradually() {
+        let backend = Arc::new(MockFanBackend::new(1));
+        backend.set_temp(50);
+        let (_config_tx, config_rx) = watch::channel(smooth_config());
+        let (shutdown_tx, handle) = spawn_engine(backend.clone(), config_rx);
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        let out = sample_pwm(&backend, &[80; 30]).await;
+        // 5 %/s ≈ 13 PWM steps per second, plus rounding.
+        for w in out.windows(2) {
+            assert!(w[1] as i16 - w[0] as i16 <= 14, "too steep: {out:?}");
+        }
+        // 80 °C → 76 %.
+        assert_eq!(*out.last().unwrap(), percent_to_pwm(76), "{out:?}");
 
         drop(shutdown_tx);
         handle.await.unwrap();
@@ -937,9 +954,12 @@ mod tests {
         let new_config = FanConfig {
             curve: vec![FanCurvePoint { temp: 0, speed: 80 }],
             min_speed_percent: 0,
-            hysteresis_degrees: 0,
             active_poll_ms: 10,
             idle_poll_ms: 10,
+            smoothing: FanSmoothing {
+                enabled: false,
+                ..FanSmoothing::default()
+            },
             ..FanConfig::default()
         };
         config_tx.send(new_config).unwrap();
@@ -983,22 +1003,14 @@ mod tests {
         let (_config_tx, config_rx) = watch::channel(test_config());
         let engine = FanCurveEngine::new(backend.clone(), config_rx);
         let config = test_config();
-        let mut last_temp = Some(50);
-        let mut last_pwm = Some(77);
-        let mut consecutive_implausible_temps = 0;
-        let mut consecutive_write_failures = 0;
-        let mut custom_curve_suspended = false;
+        let mut state = CurveState {
+            last_pwm: Some(77),
+            ..CurveState::default()
+        };
 
         backend.write_pwm(0, 77).unwrap();
         backend.set_fail_temp(true);
-        let poll_ms = engine.tick_custom_curve(
-            &config,
-            &mut last_temp,
-            &mut last_pwm,
-            &mut consecutive_implausible_temps,
-            &mut consecutive_write_failures,
-            &mut custom_curve_suspended,
-        );
+        let poll_ms = engine.tick_custom_curve(&config, &mut state);
 
         assert_eq!(poll_ms, config.active_poll_ms);
         assert_eq!(backend.read_pwm(0).unwrap(), 77);
@@ -1013,63 +1025,27 @@ mod tests {
         let (_config_tx, config_rx) = watch::channel(test_config());
         let engine = FanCurveEngine::new(backend.clone(), config_rx);
         let config = test_config();
-        let mut last_temp = Some(50);
-        let mut last_pwm = Some(77);
-        let mut consecutive_implausible_temps = 0;
-        let mut consecutive_write_failures = 0;
-        let mut custom_curve_suspended = false;
+        let mut state = CurveState {
+            last_pwm: Some(77),
+            ..CurveState::default()
+        };
 
         backend.write_pwm(0, 77).unwrap();
         backend.set_fail_temp(true);
 
-        engine.tick_custom_curve(
-            &config,
-            &mut last_temp,
-            &mut last_pwm,
-            &mut consecutive_implausible_temps,
-            &mut consecutive_write_failures,
-            &mut custom_curve_suspended,
-        );
+        engine.tick_custom_curve(&config, &mut state);
         assert_eq!(backend.read_pwm(0).unwrap(), 77);
 
-        engine.tick_custom_curve(
-            &config,
-            &mut last_temp,
-            &mut last_pwm,
-            &mut consecutive_implausible_temps,
-            &mut consecutive_write_failures,
-            &mut custom_curve_suspended,
-        );
+        engine.tick_custom_curve(&config, &mut state);
         assert_eq!(backend.read_pwm(0).unwrap(), 77);
 
-        engine.tick_custom_curve(
-            &config,
-            &mut last_temp,
-            &mut last_pwm,
-            &mut consecutive_implausible_temps,
-            &mut consecutive_write_failures,
-            &mut custom_curve_suspended,
-        );
+        engine.tick_custom_curve(&config, &mut state);
         assert_eq!(backend.read_pwm(0).unwrap(), 77);
 
-        engine.tick_custom_curve(
-            &config,
-            &mut last_temp,
-            &mut last_pwm,
-            &mut consecutive_implausible_temps,
-            &mut consecutive_write_failures,
-            &mut custom_curve_suspended,
-        );
+        engine.tick_custom_curve(&config, &mut state);
         assert_eq!(backend.read_pwm(0).unwrap(), 77);
 
-        engine.tick_custom_curve(
-            &config,
-            &mut last_temp,
-            &mut last_pwm,
-            &mut consecutive_implausible_temps,
-            &mut consecutive_write_failures,
-            &mut custom_curve_suspended,
-        );
+        engine.tick_custom_curve(&config, &mut state);
         assert_eq!(backend.read_pwm(0).unwrap(), 153);
         assert_eq!(engine.failure_counter().load(Ordering::Relaxed), 5);
     }
@@ -1082,24 +1058,16 @@ mod tests {
         let (_config_tx, config_rx) = watch::channel(test_config());
         let engine = engine_with_loads(backend.clone(), config_rx, &[10.0]);
         let config = test_config();
-        let mut last_temp = Some(50);
-        let mut last_pwm = Some(77);
-        let mut consecutive_implausible_temps = 0;
-        let mut consecutive_write_failures = 0;
-        let mut custom_curve_suspended = false;
+        let mut state = CurveState {
+            last_pwm: Some(77),
+            ..CurveState::default()
+        };
 
         backend.write_pwm(0, 77).unwrap();
-        let _ = engine.tick_custom_curve(
-            &config,
-            &mut last_temp,
-            &mut last_pwm,
-            &mut consecutive_implausible_temps,
-            &mut consecutive_write_failures,
-            &mut custom_curve_suspended,
-        );
+        let _ = engine.tick_custom_curve(&config, &mut state);
 
         assert_eq!(backend.read_pwm(0).unwrap(), 77);
-        assert_eq!(consecutive_implausible_temps, 1);
+        assert_eq!(state.consecutive_implausible_temps, 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1110,37 +1078,22 @@ mod tests {
         let (_config_tx, config_rx) = watch::channel(test_config());
         let engine = engine_with_loads(backend.clone(), config_rx, &[90.0, 90.0, 90.0, 90.0, 90.0]);
         let config = test_config();
-        let mut last_temp = Some(50);
-        let mut last_pwm = Some(77);
-        let mut consecutive_implausible_temps = 0;
-        let mut consecutive_write_failures = 0;
-        let mut custom_curve_suspended = false;
+        let mut state = CurveState {
+            last_pwm: Some(77),
+            ..CurveState::default()
+        };
 
         backend.write_pwm(0, 77).unwrap();
 
         for _ in 0..4 {
-            let _ = engine.tick_custom_curve(
-                &config,
-                &mut last_temp,
-                &mut last_pwm,
-                &mut consecutive_implausible_temps,
-                &mut consecutive_write_failures,
-                &mut custom_curve_suspended,
-            );
+            let _ = engine.tick_custom_curve(&config, &mut state);
             assert_eq!(backend.read_pwm(0).unwrap(), 77);
         }
 
-        let _ = engine.tick_custom_curve(
-            &config,
-            &mut last_temp,
-            &mut last_pwm,
-            &mut consecutive_implausible_temps,
-            &mut consecutive_write_failures,
-            &mut custom_curve_suspended,
-        );
+        let _ = engine.tick_custom_curve(&config, &mut state);
 
         assert!(backend.read_pwm(0).unwrap() > 200);
-        assert_eq!(consecutive_implausible_temps, 5);
+        assert_eq!(state.consecutive_implausible_temps, 5);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1153,25 +1106,17 @@ mod tests {
         backend.write_pwm(0, 77).unwrap();
         backend.set_fail_temp(true);
 
-        let mut last_temp = Some(50);
-        let mut last_pwm = Some(77);
-        let mut consecutive_implausible_temps = 0;
-        let mut consecutive_write_failures = 0;
-        let mut custom_curve_suspended = false;
+        let mut state = CurveState {
+            last_pwm: Some(77),
+            ..CurveState::default()
+        };
 
         for _ in 0..CUSTOM_CURVE_SUSPEND_FAILURE_THRESHOLD {
-            let _ = engine.tick_custom_curve(
-                &config,
-                &mut last_temp,
-                &mut last_pwm,
-                &mut consecutive_implausible_temps,
-                &mut consecutive_write_failures,
-                &mut custom_curve_suspended,
-            );
+            let _ = engine.tick_custom_curve(&config, &mut state);
         }
 
         assert!(
-            custom_curve_suspended,
+            state.suspended,
             "custom curve should be suspended after repeated failures"
         );
         assert!(
@@ -1192,25 +1137,14 @@ mod tests {
         let engine = FanCurveEngine::new(backend.clone(), config_rx);
         let config = test_config();
 
-        let mut last_temp = None;
-        let mut last_pwm = None;
-        let mut consecutive_implausible_temps = 0;
-        let mut consecutive_write_failures = 0;
-        let mut custom_curve_suspended = false;
+        let mut state = CurveState::default();
 
         for _ in 0..CUSTOM_CURVE_SUSPEND_FAILURE_THRESHOLD {
-            let _ = engine.tick_custom_curve(
-                &config,
-                &mut last_temp,
-                &mut last_pwm,
-                &mut consecutive_implausible_temps,
-                &mut consecutive_write_failures,
-                &mut custom_curve_suspended,
-            );
+            let _ = engine.tick_custom_curve(&config, &mut state);
         }
 
         assert!(
-            custom_curve_suspended,
+            state.suspended,
             "custom curve should be suspended after repeated write failures"
         );
         assert!(
@@ -1288,46 +1222,30 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn config_change_bypasses_hysteresis() {
+    /// A new curve (e.g. a profile switch) is approached with the normal ramp
+    /// instead of an instant jump.
+    #[tokio::test(start_paused = true)]
+    async fn config_change_ramps_to_new_curve() {
         let backend = Arc::new(MockFanBackend::new(1));
-        backend.set_temp(70); // 70°C → default curve ~62%
+        backend.set_temp(70); // default curve: 62 % → pwm 158
+        let (config_tx, config_rx) = watch::channel(smooth_config());
+        let (shutdown_tx, handle) = spawn_engine(backend.clone(), config_rx);
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        assert_eq!(backend.read_pwm(0).unwrap(), 158);
 
-        let config = FanConfig {
-            hysteresis_degrees: 10, // large hysteresis
-            active_poll_ms: 10,
-            idle_poll_ms: 10,
-            ..FanConfig::default()
-        };
-        let (config_tx, config_rx) = watch::channel(config);
-        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
-
-        let engine_backend = backend.clone();
-        let handle = tokio::spawn(async move {
-            let mut engine = FanCurveEngine::new(engine_backend, config_rx);
-            engine.run(shutdown_rx).await;
-        });
-
-        // Wait for first tick to write 70°C → ~62% → pwm 158.
-        await_pwm(&backend, 158).await;
-
-        // Now change config (different curve) WITHOUT changing temperature.
-        // The new curve maps everything to 80%.
         let new_config = FanConfig {
             curve: vec![FanCurvePoint { temp: 0, speed: 80 }],
-            min_speed_percent: 0,
-            hysteresis_degrees: 10,
-            active_poll_ms: 10,
-            idle_poll_ms: 10,
-            ..FanConfig::default()
+            ..smooth_config()
         };
         config_tx.send(new_config).unwrap();
-        tokio::task::yield_now().await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        assert!(
+            backend.read_pwm(0).unwrap() < 204,
+            "jumped straight to the new curve"
+        );
 
-        // Let engine process the config change.
-        settle().await;
-
-        // 80% → pwm 204.
+        // 62 → 80 % at 5 %/s takes ~4 s.
+        tokio::time::sleep(tokio::time::Duration::from_secs(6)).await;
         assert_eq!(backend.read_pwm(0).unwrap(), 204);
 
         drop(shutdown_tx);
