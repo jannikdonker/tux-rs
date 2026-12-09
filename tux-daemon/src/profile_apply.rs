@@ -101,6 +101,7 @@ impl ProfileApplier {
             max_speed_percent: fan.max_speed_percent,
             offset_speed_percent: fan.offset_speed_percent,
             curve: fan.curve.clone(),
+            zero_rpm: fan.zero_rpm.clone(),
             ..self.fan_base.clone()
         }
     }
@@ -618,11 +619,13 @@ mod tests {
         let mut profile = test_profile_with_fan(FanMode::CustomCurve, true);
         profile.fan.max_speed_percent = 80;
         profile.fan.offset_speed_percent = -5;
+        profile.fan.zero_rpm = Some(tux_core::fan_smoothing::ZeroRpm::default());
         applier.apply(&profile).unwrap();
 
         let config = rx.borrow();
         assert_eq!(config.max_speed_percent, 80);
         assert_eq!(config.offset_speed_percent, -5);
+        assert_eq!(config.zero_rpm, profile.fan.zero_rpm);
         assert_eq!(config.min_speed_percent, 20, "profile min wins over base");
         assert_eq!(config.curve, profile.fan.curve, "profile curve wins");
         assert_eq!(config.active_poll_ms, 750);

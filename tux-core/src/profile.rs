@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::fan_curve::{FanCurvePoint, FanMode};
+use crate::fan_smoothing::ZeroRpm;
 
 /// A complete profile grouping all per-scenario hardware settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -43,6 +44,9 @@ pub struct FanProfileSettings {
     pub offset_speed_percent: i8,
     #[serde(default)]
     pub curve: Vec<FanCurvePoint>,
+    /// Stop the fans at idle; `None` keeps them spinning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_rpm: Option<ZeroRpm>,
     /// TCC fan profile preset name (e.g. "Quiet", "Silent", "Custom").
     /// Preserved for TCC GUI round-trip; `None` means "Custom".
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +70,7 @@ impl Default for FanProfileSettings {
             max_speed_percent: 100,
             offset_speed_percent: 0,
             curve: Vec::new(),
+            zero_rpm: None,
             tcc_fan_profile: None,
         }
     }
@@ -420,6 +425,29 @@ governor = "powersave"
         assert!(profile.fan.enabled); // default true
         assert_eq!(profile.fan.max_speed_percent, 100); // default
         assert!(!profile.is_default); // default false
+        assert_eq!(profile.fan.zero_rpm, None);
+    }
+
+    #[test]
+    fn deserialize_profile_with_zero_rpm() {
+        let toml = r#"
+id = "quiet"
+name = "Quiet"
+
+[fan]
+mode = "CustomCurve"
+
+[fan.zero_rpm]
+off_below_c = 42
+
+[cpu]
+"#;
+        let profile: TuxProfile = toml::from_str(toml).unwrap();
+        let z = profile.fan.zero_rpm.as_ref().unwrap();
+        assert_eq!(z.off_below_c, 42);
+        assert_eq!(z.on_at_c, 50, "missing keys use defaults");
+        let back: TuxProfile = toml::from_str(&toml::to_string_pretty(&profile).unwrap()).unwrap();
+        assert_eq!(back.fan.zero_rpm, profile.fan.zero_rpm);
     }
 
     #[test]

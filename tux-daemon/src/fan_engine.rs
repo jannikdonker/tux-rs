@@ -463,8 +463,13 @@ impl FanCurveEngine {
         let pwm = percent_to_pwm(speed);
         if state.last_pwm != Some(pwm) {
             debug!(
-                "temp={temp}°C filtered={:.1}°C → speed={speed}% → pwm={pwm}",
-                state.smoother.filtered_temp().unwrap_or(temp as f32)
+                "temp={temp}°C filtered={:.1}°C → speed={speed}% → pwm={pwm}{}",
+                state.smoother.filtered_temp().unwrap_or(temp as f32),
+                if state.smoother.is_stopped() {
+                    " (zero-RPM: stopped)"
+                } else {
+                    ""
+                }
             );
         }
         state.last_pwm = Some(pwm);
@@ -883,6 +888,42 @@ mod tests {
             direction_reversals(tail) <= 2,
             "fan chases bursts: {tail:?}"
         );
+
+        drop(shutdown_tx);
+        handle.await.unwrap();
+    }
+
+    /// Zero-RPM through the engine: stopped at idle, started by sustained
+    /// load straight at the start speed, never written in the stall range.
+    #[tokio::test(start_paused = true)]
+    async fn zero_rpm_stops_at_idle_and_starts_under_load() {
+        let backend = Arc::new(MockFanBackend::new(2));
+        backend.set_temp(40);
+        let config = FanConfig {
+            zero_rpm: Some(tux_core::fan_smoothing::ZeroRpm::default()),
+            ..smooth_config()
+        };
+        let (_config_tx, config_rx) = watch::channel(config);
+        let (shutdown_tx, handle) = spawn_engine(backend.clone(), config_rx);
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        let idle = sample_pwm(&backend, &[40; 10]).await;
+        assert!(idle.iter().all(|&p| p == 0), "spins at idle: {idle:?}");
+        assert_eq!(backend.read_pwm(1).unwrap(), 0, "second fan too");
+
+        let spike = sample_pwm(&backend, &[85, 85, 40, 40, 40, 40, 40, 40]).await;
+        assert!(
+            spike.iter().all(|&p| p == 0),
+            "spike started fan: {spike:?}"
+        );
+
+        let load = sample_pwm(&backend, &[85; 30]).await;
+        let stall_max = percent_to_pwm(20);
+        assert!(
+            load.iter().all(|&p| p == 0 || p >= stall_max),
+            "stall range written: {load:?}"
+        );
+        assert!(*load.last().unwrap() > stall_max, "{load:?}");
 
         drop(shutdown_tx);
         handle.await.unwrap();

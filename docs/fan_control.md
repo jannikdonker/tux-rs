@@ -40,9 +40,42 @@ Each profile's `[fan]` section sets the curve and its limits:
 | `min_speed_percent` | Floor; wins over `max_speed_percent` if they conflict |
 | `max_speed_percent` | Cap (default 100) |
 | `offset_speed_percent` | Added to the curve value (−100 to 100) |
+| `zero_rpm` | Optional `[fan.zero_rpm]` table, see below |
 
 Below the first curve point the fans run at that point's speed, and above the
 last point at the last point's speed.
+
+## Zero-RPM (fans off at idle)
+
+A profile can let the fans stop when the machine is cool:
+
+```toml
+[fan.zero_rpm]
+off_below_c = 45      # stop after the temperature stayed below this…
+off_delay_s = 30.0    # …for this long (s)
+on_at_c = 50          # start again at this temperature (must be > off_below_c)
+min_on_s = 60.0       # a started fan runs at least this long (s)
+start_percent = 20    # start directly at this speed; also the floor while running
+temp_tau_s = 15.0     # slow temperature average for on/off decisions (0–120 s)
+```
+
+Every key is optional; an empty `[fan.zero_rpm]` table enables zero-RPM with
+the defaults above. Without the table the fans never stop.
+
+- The on/off decision uses its own slow temperature average. A 2-second burst
+  from 40 °C to 85 °C won't start a stopped fan, while sustained load starts it
+  within about 4 seconds.
+- A starting fan jumps straight to `start_percent`. A running fan never goes
+  below it. Fans can fail to start or stall at very low speeds, so the fans
+  are only ever off or at `start_percent` or above.
+- The fans only stop once their speed has come down to `start_percent`, never
+  straight from a higher speed.
+- A sustained emergency temperature and the sensor-failure safety speed always
+  start the fans.
+
+On boards using the Uniwill "universal" EC fan control, `tuxedo-drivers` cannot
+reliably stop the fans. The driver itself lists the boards where stopping works
+through its legacy path, including `X5AR45xS` (InfinityBook Max 15 Gen10).
 
 ## Global tuning (`/etc/tux-daemon/config.toml`)
 

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::fan_smoothing::FanSmoothing;
+use crate::fan_smoothing::{FanSmoothing, ZeroRpm};
 
 /// A single point on a fan curve: temperature → fan speed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +50,9 @@ pub struct FanConfig {
     /// Temperature filtering and ramp limits (`[fan.smoothing]`).
     #[serde(default)]
     pub smoothing: FanSmoothing,
+    /// Stop the fans at idle (`[fan.zero_rpm]`); `None` keeps them spinning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_rpm: Option<ZeroRpm>,
 }
 
 fn default_max_speed_percent() -> u8 {
@@ -86,6 +89,7 @@ impl Default for FanConfig {
             idle_poll_ms: 2000,
             hysteresis_degrees: 10,
             smoothing: FanSmoothing::default(),
+            zero_rpm: None,
         }
     }
 }
@@ -119,6 +123,9 @@ impl FanConfig {
             return Err("offset_speed_percent must be -100–100");
         }
         self.smoothing.validate()?;
+        if let Some(z) = &self.zero_rpm {
+            z.validate()?;
+        }
         for p in &self.curve {
             if p.speed > 100 {
                 return Err("curve speed must be 0–100");

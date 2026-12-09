@@ -235,6 +235,7 @@ fn tcc_to_profile(tcc: TccProfile) -> TuxProfile {
                 .map(|f| f.offset_fanspeed.clamp(-100, 100) as i8)
                 .unwrap_or(0),
             curve,
+            zero_rpm: None,
             tcc_fan_profile: fan.and_then(|f| f.fan_profile.clone()),
         },
         cpu: cpu

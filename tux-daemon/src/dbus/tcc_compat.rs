@@ -957,6 +957,7 @@ mod inner {
                             speed: 90,
                         },
                     ],
+                    zero_rpm: None,
                     tcc_fan_profile: None,
                 },
                 cpu: CpuSettings {

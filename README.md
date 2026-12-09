@@ -100,7 +100,7 @@ flox activate -- just reliability-test
 
 ### Fan Control
 
-In `CustomCurve` mode the fans follow a smoothed temperature with ramp limits and a spin-down delay, so short CPU temperature spikes don't make them surge in bursts. Sustained high temperature (≥ 90 °C for 3 s by default) bypasses the smoothing. See [docs/fan_control.md](docs/fan_control.md) for profile curve settings and the global `[fan.smoothing]` tuning.
+In `CustomCurve` mode the fans follow a smoothed temperature with ramp limits and a spin-down delay, so short CPU temperature spikes don't make them surge in bursts. Sustained high temperature (≥ 90 °C for 3 s by default) bypasses the smoothing. Profiles can opt into zero-RPM (`[fan.zero_rpm]`): the fans stop at idle and restart only under sustained warmth, with hysteresis and a minimum run time. See [docs/fan_control.md](docs/fan_control.md) for profile curve settings and the global `[fan.smoothing]` tuning.
 
 ### Desktop Power Mode (GNOME / KDE)
 

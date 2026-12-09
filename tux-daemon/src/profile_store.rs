@@ -113,6 +113,7 @@ impl ProfileStore {
         profile.fan.min_speed_percent = config.min_speed_percent;
         profile.fan.max_speed_percent = config.max_speed_percent;
         profile.fan.offset_speed_percent = config.offset_speed_percent;
+        profile.fan.zero_rpm = config.zero_rpm.clone();
         profile.fan.curve = config.curve.clone();
         let snapshot = profile.clone();
         self.persist_profile(&snapshot)?;
@@ -357,6 +358,7 @@ mod tests {
         let config = tux_core::fan_curve::FanConfig {
             max_speed_percent: 80,
             offset_speed_percent: -5,
+            zero_rpm: Some(tux_core::fan_smoothing::ZeroRpm::default()),
             ..Default::default()
         };
         store.update_fan_settings(&id, &config).unwrap();
@@ -365,6 +367,7 @@ mod tests {
         let fan = &reloaded.get(&id).unwrap().fan;
         assert_eq!(fan.max_speed_percent, 80);
         assert_eq!(fan.offset_speed_percent, -5);
+        assert!(fan.zero_rpm.is_some(), "zero-RPM survives a curve save");
     }
 
     #[test]
